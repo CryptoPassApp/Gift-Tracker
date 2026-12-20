@@ -650,6 +650,9 @@
                     <span class="text-[#475569] text-lg leading-none">›</span>
                 </button>
 
+                <div id="calcModelDetails" hidden aria-live="polite"
+                     class="text-[11px] text-[#94A3B8] num leading-relaxed whitespace-pre-line mb-3"></div>
+
                 <!-- Buy price input -->
                 <div class="rounded-xl bg-[#0B0E17]/65 border border-white/[0.05] p-3.5 mb-3">
                     <div class="flex items-center justify-between mb-2">
@@ -1356,6 +1359,10 @@
                 'calc.collection': 'коллекция',
                 'calc.model': 'модель',
                 'calc.noQuote': 'Нет актуальной цены',
+                'calc.sales': 'Последние продажи модели',
+                'calc.noSales': 'Нет данных о продажах модели',
+                'feed.estimate': 'Оценка перепродажи',
+                'feed.next': 'Следующий лот Portals',
                 'calc.modelFloor': 'Модель · от {floor} TON',
                 'calc.collectionFloor': 'Коллекция · флор {floor} TON',
                 'calc.pickSub': '{n} коллекций · поиск по названию',
@@ -1473,6 +1480,10 @@
                 'calc.collection': 'collection',
                 'calc.model': 'model',
                 'calc.noQuote': 'No current price',
+                'calc.sales': 'Latest model sales',
+                'calc.noSales': 'No model sales data',
+                'feed.estimate': 'Resale estimate',
+                'feed.next': 'Next Portals listing',
                 'calc.modelFloor': 'Model · from {floor} TON',
                 'calc.collectionFloor': 'Collection · floor {floor} TON',
                 'calc.pickSub': '{n} collections · search by name',
@@ -2322,7 +2333,9 @@
             const sources = sig.floor_sources;
             const anchor = Number(sources?.getgems);
             const floor = Number(sig.floor_price);
-            return sources?.confirmed === true && Number.isFinite(anchor) && floor > 0 && floor <= anchor;
+            const cap = Number(sources?.sale_cap);
+            return sources?.confirmed === true && Number.isFinite(anchor) && floor > 0 && floor <= anchor
+                && Number.isFinite(cap) && floor <= cap;
         }
 
         function applyFeedList(rawList, animate) {
@@ -2457,7 +2470,7 @@
             const sources = isModelFloor && sig.floor_sources && typeof sig.floor_sources === 'object'
                 ? sig.floor_sources : null;
             const anchors = [];
-            if (sources && Number(sources.portals) > 0) anchors.push('Portals ' + fmtTon(Number(sources.portals)));
+            if (sources && Number(sources.portals) > 0) anchors.push(t('feed.next') + ' ' + fmtTon(Number(sources.portals)));
             if (sources && Number(sources.getgems) > 0) anchors.push('Getgems ' + fmtTon(Number(sources.getgems)));
             if (sources && Number(sources.fragment) > 0) anchors.push('Fragment ' + fmtTon(Number(sources.fragment)));
             if (sources && Number(sources.sale) > 0) anchors.push('Sales avg ' + fmtTon(Number(sources.sale)));
@@ -2467,21 +2480,23 @@
                     if (!Number.isFinite(price) || price <= 0) return '';
                     const date = String(sale.date || '');
                     const dateLabel = date.length >= 10 ? date.slice(8, 10) + '.' + date.slice(5, 7) : '';
-                    return fmtTon(price) + (dateLabel ? ' (' + dateLabel + ')' : '');
+                    return (sale.market ? sale.market + ' ' : '') + fmtTon(price) + (dateLabel ? ' (' + dateLabel + ')' : '');
                 }).filter(Boolean)
                 : [];
             const bySales = !!(sources && sources.by === 'sale');
             const floorLabel = basisModel
-                ? ('Floor · ' + esc(basisModel) + (isModelFloor && others ? ' · ' + others + ' др.' : ''))
+                ? ((isModelFloor ? t('feed.estimate') : 'Floor') + ' · ' + esc(basisModel) + (isModelFloor && others ? ' · ' + others + ' др.' : ''))
                 : (rawBasis === 'mrkt_bid' ? 'MRKT автобай' : 'Floor');
             const belowLabel = !isModelFloor
                 ? 'Below Floor'
-                : (sources ? (bySales ? 'Below Recent Sales' : 'Below Market Floor') : 'Below Model Floor');
+                : (bySales ? 'Below Recent Sales' : 'Below Resale Estimate');
             const anchorsLine = anchors.length
                 ? '<p class="text-[10px] text-[#94A3B8] num mt-2 text-left">' + esc(anchors.join(' · ')) + '</p>'
                 : '';
             const recentSalesLine = recentSales.length
-                ? '<p class="text-[10px] text-[#94A3B8] num mt-1 text-left">Latest Fragment sales, TON: ' + esc(recentSales.join(' · ')) + '</p>'
+                ? '<p class="text-[10px] text-[#94A3B8] num mt-1 text-left">' +
+                  (sources.sales_source === 'ygift' ? t('calc.sales') + ' · Ygift' : 'Latest Fragment sales') +
+                  ', TON · ' + esc(recentSales.join(' · ')) + '</p>'
                 : '';
             const traits = [sig.backdrop, sig.symbol].map(traitChip).join('');
 
@@ -2546,7 +2561,7 @@
                 // Пояснение без лишней строки: в заголовке сразу видно, что
                 // net уже за вычетом комиссии маркета и газа сети.
                 '<div class="flex items-center justify-between mb-3 px-1">' +
-                    '<p class="text-[10px] text-[#475569] uppercase font-bold tracking-widest">Profit after ' + (getMarketFee(sig.source) * 100).toFixed(0) + '% fee + gas</p>' +
+                    '<p class="text-[10px] text-[#475569] uppercase font-bold tracking-widest">' + (isModelFloor ? 'Est. profit after ' : 'Profit after ') + (getMarketFee(sig.source) * 100).toFixed(0) + '% fee + gas</p>' +
                     '<p class="num text-sm font-extrabold text-[#00E676]">+' + fmtTon(sig.net_profit_ton) + ' TON' +
                       ' <span class="text-[#94A3B8] font-bold">(' + fmtUsd(sig.net_profit_ton) + ')</span></p>' +
                 '</div>' +
@@ -2789,9 +2804,36 @@
             }
         }
 
+        async function renderCalcModelDetails() {
+            const panel = $('#calcModelDetails');
+            const model = state.calcModel;
+            const gift = state.calcGift.name;
+            panel.hidden = !model;
+            panel.textContent = '';
+            if (!model) return;
+            const asks = [['Portals', model.asks?.portals], ['Getgems', model.asks?.getgems]]
+                .filter(([, price]) => Number(price) > 0)
+                .map(([market, price]) => market + ' ' + fmtTon(Number(price), 2) + ' TON');
+            const heading = asks.length ? asks.join(' · ') + '\n' : '';
+            panel.textContent = heading + t('calc.sales') + '…';
+            let sales = [];
+            try {
+                const data = await api('/api/gifts/model-sales?' + new URLSearchParams({name: gift, model: model.name}));
+                if (Array.isArray(data.sales)) sales = data.sales.slice(0, 3);
+            } catch (e) { /* История продаж не влияет на текущий минимум предложений. */ }
+            if (state.calcModel !== model || state.calcGift.name !== gift) return;
+            const lines = sales.map(sale =>
+                sale.date + ' · ' + sale.market + ' #' + sale.number + ' · ' + fmtTon(sale.price, 2) + ' TON'
+            );
+            panel.textContent = heading + (lines.length
+                ? t('calc.sales') + ' · Ygift\n' + lines.join('\n')
+                : t('calc.noSales'));
+        }
+
         function selectCalcGift(gift, model) {
             state.calcGift = gift;
             state.calcModel = model || null;
+            renderCalcModelDetails();
             renderCalcChips();
             // Покупатель вводит цену своего лота. Не придумываем скидку 20%.
             $('#calcBuyPrice').value = '';
@@ -2936,6 +2978,7 @@
                 if (state.calcGift.name === giftName && state.calcModel) {
                     const name = state.calcModel.name;
                     state.calcModel = (models || []).find(m => m.name === name) || { name, floor: null };
+                    renderCalcModelDetails();
                     renderCalcChips();
                     recalcFlip();
                 }

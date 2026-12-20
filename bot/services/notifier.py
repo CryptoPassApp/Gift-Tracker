@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 from datetime import datetime
@@ -108,7 +109,8 @@ def _floor_line(signal: Signal) -> str:
         sources = getattr(signal, "floor_sources", None) or {}
         anchors = []
         if sources.get("portals"):
-            anchors.append(f"Portals {float(sources['portals']):g}")
+            label = "Следующий лот Portals" if sources.get("sale_cap") else "Portals"
+            anchors.append(f"{label} {float(sources['portals']):g}")
         if sources.get("getgems"):
             anchors.append(f"Getgems {float(sources['getgems']):g}")
         if sources.get("fragment"):
@@ -126,13 +128,17 @@ def _floor_line(signal: Signal) -> str:
             date = str(sale.get("date") or "")
             date_label = f"{date[8:10]}.{date[5:7]}" if len(date) >= 10 else ""
             if price > 0:
-                recent_sales.append(f"{price:g}" + (f" ({date_label})" if date_label else ""))
+                venue = html.escape(str(sale.get("market") or ""))
+                recent_sales.append(f"{venue} {price:g}".strip() + (f" ({date_label})" if date_label else ""))
         if anchors:
             how = "по продажам" if sources.get("by") == "sale" else "по площадкам"
             line = f"📉 Флор модели {model} · {how}: <b>{signal.floor_price:g} TON</b>"
+            if sources.get("sale_cap"):
+                line = f"📉 Оценка перепродажи {html.escape(model)} · <b>{signal.floor_price:g} TON</b>"
             lines = [line, " · ".join(anchors)]
             if recent_sales:
-                lines.append("Последние продажи Fragment, TON: " + " · ".join(recent_sales))
+                source = "Ygift" if sources.get("sales_source") == "ygift" else "Fragment"
+                lines.append(f"Последние продажи {source}, TON: " + " · ".join(recent_sales))
             return "\n".join(lines)
         try:
             others = int(getattr(signal, "model_others", None) or 0)

@@ -94,6 +94,7 @@ async def _same_floor(gift_name, model, *, portals_ask=None, others=0):
         "portals": round(float(portals_ask), 2), "others": others,
         "getgems": round(float(portals_ask) * 1.2, 2),
         "fragment": round(float(portals_ask) * 1.5, 2),
+        "sale_cap": round(float(portals_ask), 2),
         "ref": round(float(portals_ask), 2), "by": "portals", "confirmed": True,
     }
 
@@ -459,7 +460,7 @@ def _ladder_lot(**overrides) -> Lot:
         "gift_name": "Snoop Cigar", "lot_number": "#36974", "price": 20.21,
         "marketplace_url": ITEM_URL.format(id=DEAL_ID), "source": "portals", "model": "Happy Face",
         "model_ref_price": 27.89, "model_ref_others": 3,
-        "model_ref_sources": {"portals": 27.89, "getgems": 29, "ref": 27.89, "confirmed": True},
+        "model_ref_sources": {"portals": 27.89, "getgems": 29, "sale_cap": 29, "ref": 27.89, "confirmed": True},
     }
     values.update(overrides)
     return Lot(**values)
@@ -863,6 +864,7 @@ def _stub_fragment_pages(monkeypatch, market, *, asks, sold_rows=None):
         rows = sold_rows if sold else asks
         return None if rows is None else list(rows)
 
+    monkeypatch.setattr(market, "model_sales", AsyncMock(return_value=[]))
     monkeypatch.setattr(market, "_fetch_fragment_model_page", fake_page)
     return calls
 
@@ -880,6 +882,63 @@ class TestCrossMarketFloor:
         market._portals_collections = {"snoopcigar": {"id": "col-1", "name": "Snoop Cigar"}}
         market._portals_collections_at = time.monotonic()
         return market
+
+    async def test_diamond_ring_silver_lake_27938(self, settings, monkeypatch):
+        """Следующий лот Portals и Getgems совпали на 68, сделки шли по 54–55."""
+        gift, model = "Diamond Ring", "Silver Lake"
+        settings.MARKET_SOURCE = "giftdataset"
+        market = MarketAPI(settings)
+        market._catalog = {gift: {"fragment_slug": "diamondring", "address": "EQring"}}
+        market._store_portals_quotes("diamondring", {"models": [{"name": model, "floor_price": "56.03"}]})
+        market.get_floors = AsyncMock(return_value={})
+        market.dataset_model_images = AsyncMock(return_value={})
+        market._getgems_api.model_prices = AsyncMock(return_value={model: 68})
+        market._getgems_api.model_floor = AsyncMock(return_value={"floor": 68})
+        quote, = (await models_payload(market, gift))["models"]
+        assert quote["floor"] == 56.03 and quote["asks"] == {"portals": 56.03, "getgems": 68}
+
+        lookup = market.model_sales
+        _stub_fragment_pages(monkeypatch, market, asks=[(42, 125, "", "sale")])
+        monkeypatch.setattr(market, "model_sales", lookup)
+        keys = {"collection": gift, "model": model}
+        sale = {**keys, "number": 27938, "price_ton": 55, "marketplace": "MRKT", "sold_at": _iso(1)}
+        history = {**keys, "sales": [
+            {**sale, "model": "Other", "price_ton": 90},
+            {**sale, "collection": "Other", "price_ton": 80},
+            {**sale, "number": 10250, "price_ton": 54.91, "marketplace": "Portals", "sold_at": _iso(25)},
+            sale, sale, {**sale, "price_ton": 54.35, "marketplace": "Portals", "sold_at": _iso(22)},
+            {**sale, "sold_at": _iso(-2)}, {**sale, "sold_at": _iso(4), "price_ton": None},
+        ]}
+        assert not market._parse_model_sales(history, "Other", model)
+        assert not market._parse_model_sales(history, gift, "Other")
+        post = AsyncMock(return_value=httpx.Response(200, json={"result": {"structuredContent": history}}))
+        monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+        rows = [{**_row(num, price, model), "name": gift}
+                for num, price in [(27938, 56.03), (30875, 68), (3, 71.99), (4, 78)]]
+        candidate, = market._ladder_lots(rows)
+        assert candidate.model_ref_price == 68
+        ref = await market.model_floor_reference(gift, model, portals_ask=68)
+        assert [row["price"] for row in ref["recent_sales"]] == [55, 54.35, 54.91]
+        assert ref["confirmed"] and ref["ref"] == ref["sale_cap"] == 54.75
+        assert await market._ladder_deals(rows) == []
+        rows[0]["price"] = "40"
+        deal, = await market._ladder_deals(rows)
+        assert deal.model_ref_price == 54.75
+        line = _floor_line(build_signal(deal, 54.75, settings, floor_basis="model_floor:Silver Lake"))
+        assert "Оценка перепродажи" in line and "MRKT 55" in line and "Portals 54.35" in line
+        assert "продажи Fragment" not in line
+        post.assert_awaited_once()
+        assert post.await_args.kwargs["json"]["params"] == {
+            "name": "recent_sales", "arguments": {**keys, "limit": 10},
+        }
+
+    def test_sale_cap_rejects_outlier_and_stale_history(self, settings):
+        market = MarketAPI(settings)
+        rows = [{"price": p, "date": _iso(i)[:10]} for i, p in enumerate((500, 55, 54), 1)]
+        assert market._sale_limit(rows)["sale_cap"] == 55
+        rows[2]["date"] = _iso(24 * 20)[:10]
+        assert market._sale_limit(rows) == {}
 
     async def test_ionic_dryer_popcorn_3804(self, settings, monkeypatch):
         market = MarketAPI(settings)
@@ -925,7 +984,7 @@ class TestCrossMarketFloor:
         ref = await market.model_floor_reference("Durov's Cap", "Krueger", portals_ask=999.0, others=3)
         assert ref == {
             "portals": 999.0, "others": 3, "getgems": 1000.0, "fragment": 700.0,
-            "ref": 700.0, "by": "fragment", "confirmed": True,
+            "ref": 700.0, "by": "fragment", "confirmed": False,
         }
 
     async def test_lot_above_the_other_market_is_no_deal(self, settings, monkeypatch):
@@ -936,7 +995,8 @@ class TestCrossMarketFloor:
 
     async def test_deal_keeps_portals_floor_when_fragment_is_pricier(self, settings, monkeypatch):
         market = self._market(settings)
-        _stub_fragment_pages(monkeypatch, market, asks=[(1, 30.0, "", "sale")])
+        _stub_fragment_pages(monkeypatch, market, asks=[(1, 30.0, "", "sale")],
+                             sold_rows=[_sold(30, h) for h in (1, 2, 3)])
         deals = await market._ladder_deals(_happy_face_ladder())
         assert [(lot.price, lot.model_ref_price) for lot in deals] == [(20.21, 27.89)]
         assert deals[0].model_ref_sources["fragment"] == 30.0
@@ -950,7 +1010,7 @@ class TestCrossMarketFloor:
             sold_rows=[_sold(22.0, hours) for hours in (5, 30, 50)],
         )
         deals = await market._ladder_deals(_happy_face_ladder(deal_price=18.0))
-        assert [lot.model_ref_price for lot in deals] == [24.2]          # 22 + допуск 10%
+        assert [lot.model_ref_price for lot in deals] == [22.0]
         assert deals[0].model_ref_sources["by"] == "sale"
         assert deals[0].model_ref_sources["sale"] == 22.0
 
@@ -960,7 +1020,7 @@ class TestCrossMarketFloor:
             monkeypatch, market, asks=[(1, 30.0, "", "sale")],
             sold_rows=[_sold(21.0, hours) for hours in (5, 30, 50)],
         )
-        # 20.21 против 23.1 (средняя продажа 21 + 10%) — -12.5%, ниже порога.
+        # 20.21 против 21 — ниже порога.
         assert await market._ladder_deals(_happy_face_ladder()) == []
 
     async def test_few_or_old_sales_are_not_an_anchor(self, settings, monkeypatch):
@@ -999,12 +1059,12 @@ class TestCrossMarketFloor:
         assert [(lot.price, lot.model_ref_price) for lot in deals] == [(20.21, 27.89)]
         assert deals[0].model_ref_sources["sale"] == 30.0
 
-    async def test_getgems_is_sufficient_when_fragment_is_down(self, settings, monkeypatch):
+    async def test_getgems_without_recent_sales_does_not_confirm_discount(self, settings, monkeypatch):
         market = self._market(settings)
         _stub_fragment_pages(monkeypatch, market, asks=None)
-        assert len(await market._ladder_deals(_happy_face_ladder())) == 1
+        assert await market._ladder_deals(_happy_face_ladder()) == []
         ref = await market.model_floor_reference("Snoop Cigar", "Happy Face", portals_ask=27.89)
-        assert ref["confirmed"] and ref["ref"] == 27.89 and "fragment" not in ref
+        assert not ref["confirmed"] and ref["ref"] == 27.89 and "fragment" not in ref
         assert market._fragment_model_anchors[("Snoop Cigar", "Happy Face")]["failed"] is True
 
     async def test_anchors_are_cached_per_model(self, settings, monkeypatch):
@@ -1018,12 +1078,12 @@ class TestCrossMarketFloor:
         market = self._market(settings)
         _stub_fragment_pages(monkeypatch, market, asks=[(1, 900.0, "", "sale")])
         ref = await market.model_floor_reference("Snoop Cigar", "Happy Face", portals_ask=27.89)
-        assert ref["confirmed"] and "fragment" not in ref
+        assert not ref["confirmed"] and "fragment" not in ref
         # В пределах 3x (30 против 27.89) тот же аск — нормальное подтверждение.
         _stub_fragment_pages(monkeypatch, market, asks=[(1, 30.0, "", "sale")])
         market._fragment_model_anchors.clear()
         ref = await market.model_floor_reference("Snoop Cigar", "Happy Face", portals_ask=27.89)
-        assert ref["confirmed"] and ref["fragment"] == 30.0
+        assert not ref["confirmed"] and ref["fragment"] == 30.0
 
     async def test_ladder_fetch_works_without_mocks(self, settings, monkeypatch):
         """Регрессия: лишний await перед синхронным поиском коллекции ронял
@@ -1214,6 +1274,8 @@ class TestEngineCrossMarket:
         result = {"floor": getgems} if getgems is not None else None
         monkeypatch.setattr(market._getgems_api, "model_floor", AsyncMock(return_value=result))
         market._catalog = {"Snoop Cigar": {"fragment_slug": "snoopcigar"}}
+        if sold_rows is None:
+            sold_rows = [_sold(30, h) for h in (1, 2, 3)]
         _stub_fragment_pages(monkeypatch, market, asks=asks, sold_rows=sold_rows)
         if ladder is not None:
             async def fetch_ladder(gift, model):
@@ -1226,7 +1288,7 @@ class TestEngineCrossMarket:
         sources = {
             "portals": 27.89, "others": 3, "getgems": 29.0, "fragment": 30.0, "ref": 27.89,
             "recent_sales": [{"date": "2026-12-19", "price": 24.4}],
-            "by": "portals", "confirmed": True,
+            "by": "portals", "confirmed": True, "sale_cap": 29,
         }
         engine, market = await _engine(db, settings, monkeypatch, live_item={"status": "listed", "price": "20.21"})
         monkeypatch.setattr(market, "get_listings", lambda: _async([_ladder_lot(model_ref_sources=sources)]))
@@ -1253,7 +1315,7 @@ class TestEngineCrossMarket:
     async def test_new_sale_replaces_old_sources_at_unchanged_floor(self, db, settings, monkeypatch):
         sale = _sold(24.4, 1)
         engine = await self._engine(
-            db, settings, monkeypatch, asks=[(1, 30.0, "", "sale")], sold_rows=[sale],
+            db, settings, monkeypatch, asks=[(1, 30.0, "", "sale")], sold_rows=[sale, _sold(30, 2), _sold(30, 3)],
             ladder=[(20.21, DEAL_ID), (27.89, OTHER_IDS[0])],
         )
         previous = {
@@ -1264,9 +1326,9 @@ class TestEngineCrossMarket:
         assert await engine.verify_feed() == 0
         row, = await _rows(db)
         assert row.floor_price == 27.89
-        assert _signal_to_dict(row)["floor_sources"] == {
-            **previous, "recent_sales": [{"date": sale[2][:10], "price": 24.4}],
-        }
+        updated = _signal_to_dict(row)["floor_sources"]
+        assert updated["recent_sales"][0] == {"date": sale[2][:10], "price": 24.4}
+        assert updated["sale_cap"] == 28.13 and updated["confirmed"]
 
     async def test_removes_old_rorschach_card_without_getgems(self, db, settings, monkeypatch):
         engine, market = await _engine(db, settings, monkeypatch, live_item={"status": "listed", "price": "8.20"})
@@ -1289,7 +1351,7 @@ class TestEngineCrossMarket:
             db, settings, monkeypatch, asks=[(1, 21.0, "", "sale")], getgems=None,
             ladder=[(20.21, DEAL_ID), (27.89, OTHER_IDS[0])],
         )
-        await _insert_card(db, sources='{"getgems": 27.89, "confirmed": true}')
+        await _insert_card(db, sources='{"getgems": 27.89, "confirmed": true, "sale_cap": 27.89}')
         assert await engine.verify_feed() == 0
         row, = await _rows(db)
         assert row.floor_price == 27.89 and json.loads(row.floor_sources)["getgems"] == 27.89
@@ -1385,9 +1447,10 @@ class TestCalculatorFloors:
         assert market._observed_model_floor("Lunar Snake", "Rorschach") == 6.9
 
     async def test_api_skips_legacy_signals_before_collection_limit(self, db, settings):
-        await _insert_card(db, sources='{"getgems": 28, "confirmed": true}')
+        await _insert_card(db, sources='{"getgems": 28, "confirmed": true, "sale_cap": 28}')
         async with db.session() as session:
-            for i, sources in enumerate([None, "invalid", '{"getgems": 9, "confirmed": true}',
+            for i, sources in enumerate([None, "invalid", '{"getgems": 68, "confirmed": true}',
+                                         '{"getgems": 9, "confirmed": true, "sale_cap": 28}',
                                          '{"portals": 27.89, "fragment": 30, "confirmed": true}']):
                 session.add(SnipeSignal(
                     gift_name="Snoop Cigar", lot_number=f"#{i}", floor_price=27.89, deal_price=20.21,
@@ -1397,7 +1460,7 @@ class TestCalculatorFloors:
                 ))
         visible = await query_feed(db, settings, per_gift_limit=1)
         assert [row.lot_number for row in visible] == ["#36974"]
-        assert len(await _rows(db)) == 5
+        assert len(await _rows(db)) == 6
 
     async def test_new_portals_collections_join_catalog_and_ladder(self, settings):
         market = MarketAPI(settings)
@@ -1490,7 +1553,8 @@ class TestFrontendFloorLabels:
 
     def test_card_carries_and_names_the_anchors(self):
         assert self.HTML.count("floor_sources: raw.floor_sources || null,") == 2   # обе нормализации
-        assert "Below Market Floor" in self.HTML and "Below Recent Sales" in self.HTML
+        assert "Below Resale Estimate" in self.HTML and "Below Recent Sales" in self.HTML
+        assert "floor <= cap" in self.HTML and "/api/gifts/model-sales?" in self.HTML
         assert "anchorsLine" in self.HTML
         assert "sources.getgems" in self.HTML
         assert "sources.recent_sales.slice(0, 3)" in self.HTML

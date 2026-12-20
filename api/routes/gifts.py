@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import or_, select
 
 from api.dependencies import get_current_user
+from api.rate_limiter import InMemoryRateLimiter
 from bot.config import get_settings
 from bot.models import SnipeSignal, User
 from bot.services.market_api import (
@@ -27,6 +28,7 @@ from bot.services.market_api import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/gifts", tags=["gifts"])
+sales_limiter = InMemoryRateLimiter(max_requests=30, window_sec=60)
 
 
 async def query_feed(
@@ -328,6 +330,7 @@ async def models_payload(market: Any, name: str) -> dict[str, Any]:
         # Исторический минимум ограничивает только цены датасета.
         # У живых котировок он может быть ниже всех текущих предложений.
         observed_floor = getattr(market, "_observed_model_floor", None) if source == "dataset" else None
+        asks = getattr(prices, "model_asks", {})
         entries: list[dict[str, Any]] = []
         for model, floor in prices.models.items():
             if observed_floor is not None:
@@ -340,6 +343,7 @@ async def models_payload(market: Any, name: str) -> dict[str, Any]:
             entries.append(
                 {
                     "name": model,
+                    **({"asks": asks[model]} if model in asks else {}),
                     "floor": floor,
                     # Точный рендер из Portals, иначе официальный webp модели.
                     "image": (
@@ -358,6 +362,24 @@ async def models_payload(market: Any, name: str) -> dict[str, Any]:
         "models": models,
         "source": source if models else "none",
     }
+
+
+@router.get("/model-sales")
+async def get_model_sales(
+    request: Request,
+    name: str = Query(..., min_length=1, max_length=64),
+    model: str = Query(..., min_length=1, max_length=128),
+) -> dict[str, Any]:
+    """Продажи выбранной в калькуляторе модели. Не запрашиваем весь каталог."""
+    sales_limiter.check(request)
+    market = request.app.state.market
+    if name not in market.get_catalog():
+        return {"sales": []}
+    prices = await market.get_trait_prices(name)
+    if not prices or model not in prices.models:
+        return {"sales": []}
+    sales = await market.model_sales(name, model)
+    return {"sales": sales[:3]}
 
 
 @router.get("/rates")

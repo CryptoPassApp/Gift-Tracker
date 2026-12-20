@@ -171,14 +171,13 @@ class Settings(BaseSettings):
     # Для сигнала обязателен minPrice модели из Getgems. Индекс может
     # включать сам лот Portals. Соседние лоты Portals и предложения
     # Fragment той же модели могут только снизить этот ориентир.
-    # При наличии MODEL_SALE_MIN_POINTS продаж модели за окно ограничиваем
-    # флор их средней ценой с допуском MODEL_SALE_TOLERANCE.
+    # Сигнал требует свежих продаж модели. Оценка перепродажи не выше
+    # среднего и медианы последних MODEL_SALE_MIN_POINTS сделок.
     # Одинокий лот на Fragment дороже остальных якорей в MODEL_FLOOR_MARKET_RATIO
     # раз — не рынок, а хотелка: тонкую книгу Portals он не подтверждает
     # (20.12: Magic Potion / Purple Rain — 10 000 на Fragment против 110).
     MODEL_SALE_WINDOW_DAYS: int = Field(default=14, ge=1, le=30)
     MODEL_SALE_MIN_POINTS: int = Field(default=3, ge=1, le=60)
-    MODEL_SALE_TOLERANCE: float = Field(default=0.10, ge=0.0, le=0.5)
     MODEL_FLOOR_MARKET_RATIO: float = Field(default=3.0, ge=1.0, le=20.0)
     MODEL_FLOOR_CACHE_SEC: float = Field(default=600.0, ge=30.0)
     # Пауза между страницами Fragment для флора модели (страницы тяжёлые).

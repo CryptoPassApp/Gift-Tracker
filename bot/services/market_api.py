@@ -383,6 +383,7 @@ class TraitPrices:
     symbols: dict[str, float] = field(default_factory=dict)
     fetched_at: float = 0.0
     model_source: str = "dataset"
+    model_asks: dict[str, dict[str, float]] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
@@ -395,7 +396,8 @@ def confirmed_model_floor(sources: Any, floor: float) -> bool:
         return False
     try:
         anchor = float(sources.get("getgems") or 0)
-        return math.isfinite(anchor) and 0 < floor <= anchor
+        cap = float(sources.get("sale_cap") or 0)
+        return math.isfinite(anchor) and math.isfinite(cap) and 0 < floor <= min(anchor, cap)
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -474,6 +476,9 @@ class MarketAPI:
         # Кросс-маркет флор модели: (gift, model) -> якоря Fragment и время.
         self._fragment_model_anchors: dict[tuple[str, str], dict[str, Any]] = {}
         self._fragment_model_next_request_at: float = 0.0
+        self._sales_lock = asyncio.Lock()
+        self._sales_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+        self._next_sales_request = 0.0
         # Живые флоры Getgems из публичного public-api (basic-info, без ключа):
         # датасет замораживается и занижает эталон на 30-70% — сверяемся с
         # живым рынком. Ротация по коллекциям, TTL на коллекцию.
@@ -1295,7 +1300,7 @@ class MarketAPI:
             except (TypeError, ValueError, OverflowError):
                 continue
             if name and math.isfinite(floor) and floor > 0:
-                quotes[name] = floor
+                quotes[name] = min(floor, quotes.get(name, floor))
         self._portals_model_quotes[slug] = (time.monotonic(), quotes)
         return quotes
 
@@ -1406,7 +1411,7 @@ class MarketAPI:
             floor = float((reference or {}).get("ref") or 0.0)
             if reference is None or floor <= 0:
                 continue  # данные не достались — проверим следующим обходом
-            if not reference.get("confirmed") or not reference.get("getgems"):
+            if not confirmed_model_floor(reference, floor):
                 continue
             if (floor - lot.price) / floor * 100 < threshold:
                 continue  # дешевле соседей на Portals, но не дешевле рынка
@@ -1562,7 +1567,9 @@ class MarketAPI:
             # Сначала сортируем по моменту сделки. Сортировка по дню и цене
             # выводила самую дорогую продажу дня вместо последней.
             dated_sales = []
-            for _, price, stamp, status in sold_rows or []:
+            seen_sales = set()
+            checked_at = datetime.now(timezone.utc)
+            for number, price, stamp, status in sold_rows or []:
                 if status != "sold" or not math.isfinite(price) or price <= 0 or not stamp:
                     continue
                 try:
@@ -1571,7 +1578,11 @@ class MarketAPI:
                     continue
                 if moment.tzinfo is None:
                     moment = moment.replace(tzinfo=timezone.utc)
-                dated_sales.append((moment.astimezone(timezone.utc), price))
+                moment = moment.astimezone(timezone.utc)
+                if moment > checked_at or (number, moment) in seen_sales:
+                    continue
+                seen_sales.add((number, moment))
+                dated_sales.append((moment, price))
             dated_sales.sort(key=lambda pair: pair[0], reverse=True)
             sales = [(moment.date().isoformat(), price) for moment, price in dated_sales]
             anchors = {
@@ -1594,14 +1605,105 @@ class MarketAPI:
         self._fragment_model_anchors[key] = anchors
         return None if anchors.get("failed") else anchors
 
-    def _recent_sale_average(self, sales: list[tuple[str, float]]) -> float | None:
-        """Средняя цена продаж модели за окно; None — продаж меньше порога."""
-        window = int(self.settings.MODEL_SALE_WINDOW_DAYS)
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=window - 1)).date().isoformat()
-        recent = [price for day, price in sales if day >= cutoff]
-        if len(recent) < int(self.settings.MODEL_SALE_MIN_POINTS):
-            return None
-        return sum(recent) / len(recent)
+    @staticmethod
+    def _parse_model_sales(data: Any, gift: str, model: str) -> list[dict[str, Any]]:
+        """Принимаем только сделки нужной коллекции и модели с ценой в TON."""
+        if not isinstance(data, dict):
+            return []
+
+        def matches(row: dict[str, Any]) -> bool:
+            return all(
+                isinstance(row.get(key), str)
+                and row[key].strip().replace("’", "'").casefold() == expected.strip().replace("’", "'").casefold()
+                for key, expected in (("collection", gift), ("model", model))
+            )
+
+        if not matches(data) or not isinstance(data.get("sales"), list):
+            return []
+        now = datetime.now(timezone.utc)
+        sales = []
+        seen = set()
+        for row in data["sales"]:
+            if not isinstance(row, dict) or not matches(row):
+                continue
+            venue = row.get("marketplace")
+            if venue not in ("Portals", "MRKT", "Getgems", "GetGems", "Fragment", "Tonnel", "Telegram"):
+                continue
+            try:
+                stamp = datetime.fromisoformat(str(row.get("sold_at")).replace("Z", "+00:00"))
+                number = int(row.get("number"))
+                price = float(row.get("price_ton"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if stamp.tzinfo is None or stamp > now or number < 1 or not math.isfinite(price) or price <= 0:
+                continue
+            stamp = stamp.astimezone(timezone.utc)
+            key = (number, stamp)
+            if key in seen or isinstance(row.get("price_ton"), bool):
+                continue
+            seen.add(key)
+            sales.append({"date": stamp.date().isoformat(), "sold_at": stamp.isoformat(),
+                          "price": round(price, 2), "market": venue, "number": number})
+        return sorted(sales, key=lambda sale: sale["sold_at"], reverse=True)
+
+    async def model_sales(self, gift: str, model: str) -> list[dict[str, Any]]:
+        """Публичная история Ygift. Передаём только название подарка и модели."""
+        key = (gift, model)
+        expires, cached = self._sales_cache.get(key, (0, []))
+        if expires > time.monotonic():
+            return cached
+        # Ограничиваем очередь запросов при быстрой смене моделей в Mini App.
+        try:
+            await asyncio.wait_for(self._sales_lock.acquire(), timeout=4)
+        except asyncio.TimeoutError:
+            return []
+        try:
+            now = time.monotonic()
+            expires, cached = self._sales_cache.get(key, (0, []))
+            if expires > now:
+                return cached
+            # Общая квота Ygift — 60 запросов в минуту на IP, на VPS два процесса.
+            if self._next_sales_request - now > 3:
+                return []
+            await asyncio.sleep(max(0, self._next_sales_request - now))
+            self._next_sales_request = time.monotonic() + 2.1
+            rows = []
+            try:
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    resp = await client.post(
+                        "https://ygift.app/mcp",
+                        headers={"Accept": "application/json, text/event-stream"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                            "name": "recent_sales", "arguments": {"collection": gift, "model": model, "limit": 10},
+                        }},
+                    )
+                    if resp.status_code == 429:
+                        self._next_sales_request = time.monotonic() + 60
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        result = payload.get("result") if isinstance(payload, dict) else None
+                        if isinstance(result, dict) and not result.get("isError"):
+                            rows = self._parse_model_sales(result.get("structuredContent"), gift, model)
+            except (httpx.HTTPError, ValueError):
+                logger.debug("Sales unavailable for %s / %s", gift, model)
+            if len(self._sales_cache) >= 1000:
+                self._sales_cache.pop(next(iter(self._sales_cache)))
+            self._sales_cache[key] = (time.monotonic() + (300 if rows else 60), rows)
+            return rows
+        finally:
+            self._sales_lock.release()
+
+    def _sale_limit(self, rows: list[dict[str, Any]]) -> dict[str, float]:
+        """Потолок оценки перепродажи по последним сделкам, без наценки."""
+        count = int(self.settings.MODEL_SALE_MIN_POINTS)
+        cutoff = (datetime.now(timezone.utc) - timedelta(
+            days=int(self.settings.MODEL_SALE_WINDOW_DAYS) - 1
+        )).date().isoformat()
+        sample = [row["price"] for row in rows if row["date"] >= cutoff][:count]
+        if len(sample) < count:
+            return {}
+        mean = statistics.mean(sample)
+        return {"sale": round(mean, 2), "sale_cap": round(min(mean, statistics.median(sample)), 2)}
 
     async def model_floor_reference(
         self, gift_name: str, model: str, *, portals_ask: float | None, others: int = 0
@@ -1611,8 +1713,8 @@ class MarketAPI:
         Getgems обязателен: его минимум модели объединяет собственные и
         off-chain листинги (включая Portals/MRKT). Если он недоступен, эталон
         не строим — локальные соседи не могут подтвердить сами себя.
-        Fragment asks и продажи — дополнительные якори; даты и цены продаж
-        берутся со страницы конкретной модели, без атрибуции по всей коллекции.
+        Цена сравнения требует свежих продаж именно этой модели.
+        Аск Fragment может только понизить её.
         """
         if not model or not model.strip():
             return None
@@ -1648,22 +1750,25 @@ class MarketAPI:
                     if fragment < reference:
                         reference, by = fragment, "fragment"
 
-            recent_sales = list(anchors.get("recent_sales") or [])
-            if recent_sales:
-                sources["recent_sales"] = recent_sales[:3]
-
-            sale = self._recent_sale_average(list(anchors.get("sales") or []))
-            if sale is not None:
-                sources["sale"] = round(sale, 2)
-                capped = sale * (1.0 + float(self.settings.MODEL_SALE_TOLERANCE))
-                if capped < reference:
-                    reference, by = capped, "sale"
-
+        # Getgems может показывать тот же следующий лот, что и Portals.
+        # Сравнивать с ним можно только при подтверждении продажами модели.
+        rows = await self.model_sales(gift_name, model)
+        if rows:
+            sources["recent_sales"] = rows[:3]
+            sources["sales_source"] = "ygift"
+        elif anchors:
+            rows = [{"date": day, "price": price} for day, price in anchors.get("sales", [])]
+            if rows:
+                sources["recent_sales"] = rows[:3]
+        sources.update(self._sale_limit(rows))
+        cap = sources.get("sale_cap")
+        if cap is not None and cap < reference:
+            reference, by = cap, "sale"
         return {
             **sources,
             "ref": round(reference, 2),
             "by": by,
-            "confirmed": True,
+            "confirmed": bool(cap),
         }
 
     async def fetch_portals_model_ladder(
@@ -3123,22 +3228,25 @@ class MarketAPI:
             return await self._dataset_trait_prices(gift_name)
         slug = self._portal_slug(gift_name)
         stamp, portals = self._portals_model_quotes.get(slug, (0.0, {}))
-        if not stamp or time.monotonic() - stamp >= self.settings.PORTALS_FLOORS_TTL_SEC:
+        if not stamp or time.monotonic() - stamp >= min(30, self.settings.PORTALS_FLOORS_TTL_SEC):
             data = await self._portals_get("/collections/filters", {"short_names": slug})
             info = ((data or {}).get("collections") or {}).get(slug)
             portals = self._store_portals_quotes(slug, info) if isinstance(info, dict) else {}
 
         address = entry.get("address") or (self._collection_index.get(gift_name) or {}).get("address")
         getgems = await self._getgems_api.model_prices(gift_name, address=address)
-        models = dict(portals)
+        # Калькулятор включает самый дешёвый лот, даже если сканер нашёл
+        # за ним разрыв. У каждой модели свои доступные источники.
+        asks = {name: {"portals": round(price, 2)} for name, price in portals.items()}
         labels = {name.casefold(): name for name in portals}
         for name, price in getgems.items():
             label = labels.get(name.casefold(), name)
-            models[label] = min(models.get(label, price), price)
+            asks.setdefault(label, {})["getgems"] = round(price, 2)
 
         traits = await self._dataset_trait_prices(gift_name) if entry.get("models_path") else None
         result = TraitPrices(
-            models={name: round(price, 2) for name, price in models.items() if round(price, 2) > 0},
+            models={name: min(prices.values()) for name, prices in asks.items() if min(prices.values()) > 0},
+            model_asks=asks,
             backdrops=traits.backdrops if traits else {},
             symbols=traits.symbols if traits else {},
             model_source="market" if portals and getgems else ("getgems" if getgems else "portals"),
