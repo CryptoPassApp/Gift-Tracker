@@ -21,7 +21,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from api.routes.gifts import _signal_to_dict
+from api.routes.gifts import _signal_to_dict, models_payload, query_feed
 from bot.models import SnipeSignal
 from bot.services.getgems_api import GetgemsAPI, friendly_address
 from bot.services.market_api import Lot, MarketAPI, TraitPrices
@@ -1370,6 +1370,35 @@ class TestBackgroundVerify:
 
 
 class TestCalculatorFloors:
+    async def test_live_prices_survive_historical_low_in_api(self, settings, monkeypatch):
+        settings.MARKET_SOURCE = "giftdataset"
+        market = MarketAPI(settings)
+        market._catalog = {"Lunar Snake": {"address": "EQsnake"}}
+        market._model_asks = {"Lunar Snake": {"Rorschach": {"floor": 6.9, "ts": 0.0}}}
+        market._store_portals_quotes("lunarsnake", {"models": [{"name": "Rorschach", "floor_price": "8.20"}]})
+        monkeypatch.setattr(market, "get_floors", AsyncMock(return_value={"Lunar Snake": {"floor": 7.58}}))
+        monkeypatch.setattr(market, "dataset_model_images", AsyncMock(return_value={}))
+        monkeypatch.setattr(market._getgems_api, "model_prices", AsyncMock(return_value={"Rorschach": 8.5}))
+        data = await models_payload(market, "Lunar Snake")
+        assert data["source"] == "market"
+        assert [(m["name"], m["floor"]) for m in data["models"]] == [("Rorschach", 8.2)]
+        assert market._observed_model_floor("Lunar Snake", "Rorschach") == 6.9
+
+    async def test_api_skips_legacy_signals_before_collection_limit(self, db, settings):
+        await _insert_card(db, sources='{"getgems": 28, "confirmed": true}')
+        async with db.session() as session:
+            for i, sources in enumerate([None, "invalid", '{"getgems": 9, "confirmed": true}',
+                                         '{"portals": 27.89, "fragment": 30, "confirmed": true}']):
+                session.add(SnipeSignal(
+                    gift_name="Snoop Cigar", lot_number=f"#{i}", floor_price=27.89, deal_price=20.21,
+                    discount_pct=27.5, net_profit_ton=6.72, marketplace_url=f"legacy-{i}",
+                    source="portals", model="Happy Face", floor_basis="model_floor:Happy Face",
+                    model_others=3, is_auction=False, floor_sources=sources,
+                ))
+        visible = await query_feed(db, settings, per_gift_limit=1)
+        assert [row.lot_number for row in visible] == ["#36974"]
+        assert len(await _rows(db)) == 5
+
     async def test_new_portals_collections_join_catalog_and_ladder(self, settings):
         market = MarketAPI(settings)
         market._catalog = {}

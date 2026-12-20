@@ -19,6 +19,7 @@ from bot.services.market_api import (
     PORTALS_ITEM_URL,
     PORTALS_MARKET_URL,
     TONNEL_MARKET_URL,
+    confirmed_model_floor,
     fragment_model_image,
     friendly_address,
 )
@@ -113,6 +114,12 @@ async def query_feed(
     selected: list[SnipeSignal] = []
     per_gift: dict[str, int] = {}
     for sig in rows:
+        # До фоновой сверки старые карточки не должны попадать в ленту
+        # или занимать лимит коллекции. Это касается и демо, и Mini App.
+        if (sig.floor_basis or "").startswith("model_floor:") and not confirmed_model_floor(
+            _floor_sources(sig), sig.floor_price
+        ):
+            continue
         used = per_gift.get(sig.gift_name, 0)
         if used >= cap:
             continue
@@ -306,6 +313,7 @@ async def models_payload(market: Any, name: str) -> dict[str, Any]:
     info = floors.get(name) or {}
     prices = await market.get_trait_prices(name)
     models: list[dict[str, Any]] = []
+    source = getattr(prices, "model_source", "dataset")
     if prices is not None and prices.models:
         get_image = getattr(market, "portal_model_image", None)
         # Рендеры моделей из датасета (официальные webp-ассеты Telegram) —
@@ -317,11 +325,9 @@ async def models_payload(market: Any, name: str) -> dict[str, Any]:
                 dataset_images = await dataset_loader(name)
             except Exception:  # noqa: BLE001 — картинки не должны ломать модели
                 dataset_images = {}
-        # Зависшие датасетные хотелки режутся реально увиденными краулером
-        # асками и здесь: иначе калькулятор показывает «Stripes 15300», когда
-        # весь рынок модели стоит с 8888 — та же ложь, что жгла ленту фейковыми
-        # «ликвидациями» (2026-11-07).
-        observed_floor = getattr(market, "_observed_model_floor", None)
+        # Исторический минимум ограничивает только цены датасета.
+        # У живых котировок он может быть ниже всех текущих предложений.
+        observed_floor = getattr(market, "_observed_model_floor", None) if source == "dataset" else None
         entries: list[dict[str, Any]] = []
         for model, floor in prices.models.items():
             if observed_floor is not None:
@@ -350,7 +356,7 @@ async def models_payload(market: Any, name: str) -> dict[str, Any]:
         "name": name,
         "floor": info.get("floor"),
         "models": models,
-        "source": "dataset" if models else "none",
+        "source": source if models else "none",
     }
 
 

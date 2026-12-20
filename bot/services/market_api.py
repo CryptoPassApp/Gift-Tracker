@@ -382,10 +382,22 @@ class TraitPrices:
     backdrops: dict[str, float] = field(default_factory=dict)
     symbols: dict[str, float] = field(default_factory=dict)
     fetched_at: float = 0.0
+    model_source: str = "dataset"
 
     @property
     def is_empty(self) -> bool:
         return not (self.models or self.backdrops or self.symbols)
+
+
+def confirmed_model_floor(sources: Any, floor: float) -> bool:
+    """Старые карточки с одними соседями Portals и Fragment не подтверждены."""
+    if not isinstance(sources, dict) or sources.get("confirmed") is not True:
+        return False
+    try:
+        anchor = float(sources.get("getgems") or 0)
+        return math.isfinite(anchor) and 0 < floor <= anchor
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _liquidity_for(gift_name: str) -> dict[str, str]:
@@ -3129,6 +3141,7 @@ class MarketAPI:
             models={name: round(price, 2) for name, price in models.items() if round(price, 2) > 0},
             backdrops=traits.backdrops if traits else {},
             symbols=traits.symbols if traits else {},
+            model_source="market" if portals and getgems else ("getgems" if getgems else "portals"),
             fetched_at=time.monotonic(),
         )
         return None if result.is_empty else result

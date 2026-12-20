@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import re
 import time
 from collections import OrderedDict
@@ -25,7 +24,7 @@ from sqlalchemy.orm import selectinload
 from bot.config import Settings
 from bot.database import Database
 from bot.models import Alert, SnipeSignal, User
-from bot.services.market_api import Lot, MarketAPI
+from bot.services.market_api import Lot, MarketAPI, confirmed_model_floor
 from bot.services.notifier import Notifier
 
 logger = logging.getLogger(__name__)
@@ -193,17 +192,6 @@ def is_long_auction_junk(signal: Signal, settings: Settings) -> bool:
     return floor <= float(settings.AUCTION_LONG_MIN_FLOOR_TON)
 
 
-def _confirmed_model_floor(sources: Any, floor: float) -> bool:
-    """Старые карточки с одними соседями Portals и Fragment не подтверждены."""
-    if not isinstance(sources, dict) or sources.get("confirmed") is not True:
-        return False
-    try:
-        anchor = float(sources.get("getgems") or 0)
-        return math.isfinite(anchor) and 0 < floor <= anchor
-    except (TypeError, ValueError, OverflowError):
-        return False
-
-
 def is_model_floor_signal(signal: Any) -> bool:
     """Лот из сканера «ниже соседних лотов своей модели» (эталон — живой аск)."""
     return str(getattr(signal, "floor_basis", None) or "").startswith("model_floor:")
@@ -355,7 +343,7 @@ class SniperEngine:
 
             # В очереди может лежать лот, собранный по старым правилам.
             # Отбрасываем до дедупликации, записи в БД и любых уведомлений.
-            if (basis or "").startswith("model_floor:") and not _confirmed_model_floor(
+            if (basis or "").startswith("model_floor:") and not confirmed_model_floor(
                 lot.model_ref_sources, reference
             ):
                 continue
@@ -1018,9 +1006,9 @@ class SniperEngine:
                 saved = json.loads(getattr(signal, "floor_sources", None) or "null")
             except (TypeError, ValueError):
                 saved = None
-            return None if _confirmed_model_floor(saved, signal.floor_price) else "removed"
+            return None if confirmed_model_floor(saved, signal.floor_price) else "removed"
         floor = reference.get("ref")
-        if not floor or not _confirmed_model_floor(reference, float(floor)):
+        if not floor or not confirmed_model_floor(reference, float(floor)):
             return "removed"
         floor = float(floor)
         discount, profit = reprice_pricing(
