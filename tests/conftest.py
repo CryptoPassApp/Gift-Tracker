@@ -36,6 +36,8 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         # Аски моделей краулер пишет на диск — только во временную папку.
         "MODEL_ASKS_FILE": str(tmp_path / "model_asks.json"),
         "INIT_DATA_MAX_AGE_SEC": 0,  # в тестах датасет auth_date статичен (1770000000)
+        # Сверку ленты тесты вызывают сами и ждут её результат — без фоновой задачи.
+        "FEED_VERIFY_IN_BACKGROUND": False,
         "_env_file": None,  # игнорируем .env окружения разработчика
     }
     defaults.update(overrides)

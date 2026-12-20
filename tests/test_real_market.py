@@ -163,11 +163,13 @@ class TestTonapiLots:
 
 
 class TestTonapiFloorMinMerge:
-    """Срез пагинации TonAPI не задирает флор Getgems (баг «-57% при флоре 18.8»).
+    """Парсинг лотов TonAPI НЕ трогает флор коллекции.
 
-    Минимум по первым 100-200 айтемам (порядок минта) — не флор: дешевые лоты
-    лежат глубже. Эталон из датасета можно только понижать до реально
-    увиденной цены, иначе честные лоты выглядят фейковыми сделками.
+    Флор теперь живой (public-api basic-info) + снапшот эталона: парсер
+    только превращает айтемы в лоты. Старое «понизить флор до минимального
+    увиденного лота» мгновенно съедало каждую сделку (увидели андеркат —
+    записали его во флор — следующий скан уже «не сделка»): именно из-за
+    этого лента была пустой (11.12).
     """
 
     @staticmethod
@@ -197,12 +199,13 @@ class TestTonapiFloorMinMerge:
         assert market._floors_cache["Ice Cream"]["market_floors"]["getgems"] == 3.9
         assert market._catalog["Ice Cream"]["market_floors"]["getgems"] == 3.9
 
-    def test_slice_min_lowers_floor_to_seen_price(self, settings):
-        # Датасет устал (старый флор 20), а реально виден лот за 18.8 —
-        # флор честно опускается до увиденной цены.
+    def test_slice_min_does_not_lower_floor(self, settings):
+        # Увидели лот дешевле флора — флор НЕ понижаем: эталон живой +
+        # снапшот, а понижение закрывало окно сделки и опустошало ленту.
         market = self._market_with_floor(settings, 20.0)
         market._parse_tonapi_items(self._items(18.8, 25.0), "Ice Cream", {})
-        assert market._floors_cache["Ice Cream"]["market_floors"]["getgems"] == 18.8
+        assert market._floors_cache["Ice Cream"]["market_floors"]["getgems"] == 20.0
+        assert market._catalog["Ice Cream"]["market_floors"]["getgems"] == 20.0
 
     def test_floor_write_without_cache_is_noop(self, settings):
         # Никакого кэша еще нет (старт процесса) — запись не падает.
@@ -303,6 +306,64 @@ class TestModelReferencePrice:
         ref, basis = await market.reference_price(lot, floors)
         assert ref == 125.0  # Реальный Getgems флор, а не 346.8
         assert basis == "collection"
+
+
+class TestReferenceFloorSnapshot:
+    """Эталон-снапшот: флор фиксируется на REFERENCE_FLOOR_TTL_SEC.
+
+    Живой флор обновляется каждые минуты и «съедает» каждый андеркат —
+    самый дешёвый лот всегда стоит ровно на флоре. Лаг снапшота ловит
+    новые лоты ниже флора (это и есть сделка снайпера).
+    """
+
+    def _floors(self, getgems: float) -> dict:
+        return {
+            "Ice Cream": {
+                "floor": getgems,
+                "market_floors": {"getgems": getgems, "portals": getgems + 0.2},
+            }
+        }
+
+    async def test_reference_holds_old_floor_within_ttl(self, settings):
+        market = MarketAPI(settings)
+        lot = Lot(
+            gift_name="Ice Cream", lot_number="#1", price=6.5,
+            marketplace_url="https://getgems.io/nft/0:x", source="getgems",
+        )
+        # Первый вызов фиксирует снапшот 7.0.
+        assert await market.reference_price(lot, self._floors(7.0)) == (7.0, "collection")
+        # Флор на рынке упал до 6.5 (андеркат) — эталон в пределах TTL
+        # остаётся 7.0, иначе сделка мгновенно «исчезает».
+        ref, basis = await market.reference_price(lot, self._floors(6.5))
+        assert ref == 7.0
+        assert basis == "collection"
+
+    async def test_reference_renews_after_ttl(self, settings):
+        market = MarketAPI(settings)
+        lot = Lot(
+            gift_name="Ice Cream", lot_number="#2", price=6.5,
+            marketplace_url="https://getgems.io/nft/0:y", source="getgems",
+        )
+        assert (await market.reference_price(lot, self._floors(7.0)))[0] == 7.0
+        # Состарили снапшот за TTL — эталон принимает живой флор.
+        key = ("Ice Cream", "getgems")
+        floor, _ts = market._ref_snapshots[key]
+        market._ref_snapshots[key] = (floor, time.monotonic() - settings.REFERENCE_FLOOR_TTL_SEC - 1)
+        assert (await market.reference_price(lot, self._floors(6.5)))[0] == 6.5
+
+    async def test_fragment_uses_live_global_floor(self, settings):
+        """Ставка аукциона не двигает флоры Getgems/Portals — лаг не нужен."""
+        market = MarketAPI(settings)
+        lot = Lot(
+            gift_name="Ice Cream", lot_number="#3", price=6.0,
+            marketplace_url="https://fragment.com/gift/icecream-3", source="fragment",
+            is_auction=True,
+        )
+        floors = self._floors(7.0)
+        floors["Ice Cream"]["floor"] = 7.0
+        assert (await market.reference_price(lot, floors))[0] == 7.0
+        floors["Ice Cream"]["floor"] = 6.8
+        assert (await market.reference_price(lot, floors))[0] == 6.8
 
 
 class TestVerifiedAddresses:
@@ -448,3 +509,104 @@ class TestModelAskStore:
         signal = build_signal(lot, ref, settings, floor_basis=basis)
         assert signal is not None
         assert signal.discount_pct < settings.HOT_THRESHOLD_PCT
+
+
+# ---------------------------------------------------------------------------
+# Portals: пагинация листингов (2026-11-24 — дешёвые лоты лежат глубже 50)
+# ---------------------------------------------------------------------------
+
+class _FakePortalsResponse:
+    def __init__(self, status_code: int, payload: dict):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def _portals_item(item_id: str, price: str) -> dict:
+    return {
+        "id": item_id,
+        "name": "Plush Pepe",
+        "price": price,
+        "status": "listed",
+        "external_collection_number": 100,
+        "attributes": [],
+        "photo_url": None,
+    }
+
+
+async def test_portals_listings_paginate_and_dedup(settings, monkeypatch):
+    """Страницы 1..N собираются, дубли по URL схлопываются, 429 не роняет скан."""
+    settings.PORTALS_LISTINGS_PAGES = 3
+    settings.PORTALS_LISTINGS_PAGE_DELAY_SEC = 0.5
+    settings.PORTALS_LISTINGS_TTL_SEC = 0.0
+    market = MarketAPI(settings)
+    pages_requested: list[int] = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            page = int((params or {}).get("page", 1))
+            pages_requested.append(page)
+            if page == 3:
+                return _FakePortalsResponse(429, {})
+            if page == 1:
+                return _FakePortalsResponse(200, {"results": [
+                    _portals_item("id-1", "100.0"),
+                    _portals_item("id-shared", "90.0"),
+                ]})
+            return _FakePortalsResponse(200, {"results": [
+                _portals_item("id-shared", "90.0"),   # дубль со страницы 1
+                _portals_item("id-2", "85.0"),
+            ]})
+
+    async def fake_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("bot.services.market_api.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("bot.services.market_api.asyncio.sleep", fake_sleep)
+
+    lots = await market._fetch_portals_listings()
+
+    assert pages_requested == [1, 2, 3]
+    assert len(lots) == 3  # id-1, id-shared, id-2 — без дубля
+    assert sorted(lot.price for lot in lots) == [85.0, 90.0, 100.0]
+
+
+async def test_portals_listings_keep_cache_on_total_failure(settings, monkeypatch):
+    """Сеть легла на первой странице — отдаём старый кэш, не пустоту."""
+    settings.PORTALS_LISTINGS_TTL_SEC = 0.0
+    market = MarketAPI(settings)
+    cached = [Lot(
+        gift_name="Plush Pepe", lot_number="#1", price=100.0,
+        marketplace_url="https://t.me/portals_market_bot/market?startapp=gift_x",
+    )]
+    market._portals_cache = cached
+    market._portals_cached_at = -10_000.0
+
+    class BrokenClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            return _FakePortalsResponse(503, {})
+
+    monkeypatch.setattr("bot.services.market_api.httpx.AsyncClient", BrokenClient)
+
+    lots = await market._fetch_portals_listings()
+    assert lots == cached

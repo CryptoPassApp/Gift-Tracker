@@ -355,6 +355,48 @@ class TestSignalFeed:
         assert sig["floor_basis"] == "model:Barcelona"
 
 
+class TestFeedKindFilter:
+    """Переключатель «Продажа / Аукцион»: тип лота отсеивает бэкенд."""
+
+    def _seed(self, client) -> None:
+        settings = client.app.state.settings
+
+        async def seed() -> None:
+            db = Database(settings)
+            async with db.session() as session:
+                for num, auction in (("9101", False), ("9102", True)):
+                    session.add(SnipeSignal(
+                        gift_name="Plush Pepe", lot_number=f"#{num}",
+                        floor_price=16.5, deal_price=10.0, discount_pct=39.4,
+                        net_profit_ton=5.6,
+                        marketplace_url=f"https://fragment.com/gift/plushpepe-{num}",
+                        source="fragment", is_auction=auction,
+                        auction_end_ts=(datetime.now() + timedelta(hours=1)).timestamp() if auction else None,
+                    ))
+            await db.dispose()
+
+        asyncio.run(seed())
+
+    def test_sale_and_auction_are_separated(self, client, auth):
+        self._seed(client)
+        sale = client.get("/api/gifts/feed", headers=auth, params={"kind": "sale"}).json()
+        auction = client.get("/api/gifts/feed", headers=auth, params={"kind": "auction"}).json()
+        everything = client.get("/api/gifts/feed", headers=auth).json()
+        assert [s["lot_number"] for s in sale] == ["#9101"]
+        assert [s["lot_number"] for s in auction] == ["#9102"]
+        assert auction[0]["is_auction"] is True
+        assert {s["lot_number"] for s in everything} == {"#9101", "#9102"}
+
+    def test_demo_feed_filters_the_same_way(self, client):
+        self._seed(client)
+        sale = client.get("/api/demo/feed", params={"kind": "sale", "count": 40}).json()
+        auction = client.get("/api/demo/feed", params={"kind": "auction", "count": 40}).json()
+        assert [s["lot_number"] for s in sale] == ["#9101"]
+        assert [s["lot_number"] for s in auction] == ["#9102"]
+        # Неизвестное значение — не фильтр: отдаём и продажи, и аукционы.
+        assert len(client.get("/api/demo/feed", params={"kind": "bogus", "count": 40}).json()) == 2
+
+
 class TestExpiredPro:
     def test_expired_pro_is_downgraded_and_limited_to_one_alert(self, client, auth):
         """Истекший PRO теряет безлимит: второй алерт получает 403."""

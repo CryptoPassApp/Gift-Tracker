@@ -12,12 +12,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import AsyncIterator
 
-from sqlalchemy import delete, event, select, update
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from bot.config import Settings, get_settings
-from bot.models import Alert, Base, CryptoPayment, FloorSnapshot, Payment, ReferralReward, SeenLot, SnipeSignal, User
+from bot.models import Alert, Base, CryptoPayment, FloorSnapshot, Payment, PushLog, ReferralReward, SeenLot, SnipeSignal, User
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,8 @@ def _patch_schema(sync_connection) -> None:  # noqa: ANN001 — sqlalchemy callb
             "backdrop": "ALTER TABLE snipe_signals ADD COLUMN backdrop VARCHAR(64)",
             "symbol": "ALTER TABLE snipe_signals ADD COLUMN symbol VARCHAR(64)",
             "floor_basis": "ALTER TABLE snipe_signals ADD COLUMN floor_basis VARCHAR(96)",
+            "model_others": "ALTER TABLE snipe_signals ADD COLUMN model_others INTEGER",
+            "floor_sources": "ALTER TABLE snipe_signals ADD COLUMN floor_sources TEXT",
             "is_auction": "ALTER TABLE snipe_signals ADD COLUMN is_auction INTEGER DEFAULT 0 NOT NULL",
             "auction_end_ts": "ALTER TABLE snipe_signals ADD COLUMN auction_end_ts REAL",
         },
@@ -102,7 +104,11 @@ def _patch_schema(sync_connection) -> None:  # noqa: ANN001 — sqlalchemy callb
 
 
 def _purge_fake_model_signals(sync_connection) -> None:  # noqa: ANN001 — sqlalchemy callback
-    """Удаляет фейковые сигналы, рассчитанные по неликвидным ценам моделей из датасета."""
+    """Удаляет фейковые сигналы, рассчитанные по неликвидным ценам моделей из датасета.
+
+    Только базис ``model:`` (датасет). Снайпер-лоты ``model_floor:`` считаны
+    с живых асков маркета и в чистку не попадают.
+    """
     from sqlalchemy import inspect, text
 
     inspector = inspect(sync_connection)
@@ -111,7 +117,7 @@ def _purge_fake_model_signals(sync_connection) -> None:  # noqa: ANN001 — sqla
 
     result = sync_connection.execute(
         text(
-            "DELETE FROM snipe_signals WHERE floor_basis != 'collection' AND gift_name != 'Plush Pepe'"
+            "DELETE FROM snipe_signals WHERE floor_basis LIKE 'model:%' AND gift_name != 'Plush Pepe'"
         )
     )
     if result.rowcount:
@@ -262,7 +268,63 @@ class Database:
         cutoff = datetime.utcnow() - timedelta(days=days)
         async with self.session() as session:
             result = await session.execute(delete(SeenLot).where(SeenLot.seen_at < cutoff))
-            return int(result.rowcount or 0)
+            pruned_seen = int(result.rowcount or 0)
+        # Журнал пушей держим 3 дня: хватит для кулдауна (30 мин) и
+        # часового потолка, таблица не растёт бесконечно.
+        push_cutoff = datetime.utcnow() - timedelta(days=3)
+        async with self.session() as session:
+            result = await session.execute(delete(PushLog).where(PushLog.created_at < push_cutoff))
+            pruned_push = int(result.rowcount or 0)
+        return pruned_seen + pruned_push
+
+    # ------------------------------------------------------------------
+    # Анти-спам пушей (переживает рестарты)
+    # ------------------------------------------------------------------
+    async def push_gift_last_at(self, gift_name: str) -> datetime | None:
+        """Время последнего HOT-пуша по подарку (None — ещё не пушлся)."""
+        async with self.session() as session:
+            row = (
+                await session.execute(
+                    select(PushLog.created_at)
+                    .where(PushLog.gift_name == gift_name)
+                    .order_by(PushLog.created_at.desc(), PushLog.id.desc())
+                    .limit(1)
+                )
+            ).first()
+        return row[0] if row else None
+
+    async def push_count_since(self, since: datetime) -> int:
+        """Сколько HOT-пушей ушло с момента ``since`` (часовой потолок)."""
+        async with self.session() as session:
+            row = (
+                await session.execute(
+                    select(func.count(PushLog.id)).where(PushLog.created_at >= since)
+                )
+            ).first()
+        return int(row[0] or 0)
+
+    async def record_push(self, gift_name: str) -> None:
+        """Фиксирует HOT-пуш в журнале."""
+        async with self.session() as session:
+            session.add(PushLog(gift_name=gift_name))
+
+    async def last_hot_signal_created_at(self) -> datetime | None:
+        """Время самой свежей HOT-сделки в ленте (дисконт >= 30%).
+
+        Для стартового прейма push_log: пока бот был выключен, лента
+        копила HOT-лоты — первый скан после включения не должен
+        перепушить их пачкой.
+        """
+        async with self.session() as session:
+            row = (
+                await session.execute(
+                    select(SnipeSignal.created_at)
+                    .where(SnipeSignal.discount_pct >= 30.0)
+                    .order_by(SnipeSignal.created_at.desc(), SnipeSignal.id.desc())
+                    .limit(1)
+                )
+            ).first()
+        return row[0] if row else None
 
     # ------------------------------------------------------------------
     # История флоров (изменение за 24ч)
@@ -372,14 +434,22 @@ class Database:
             "last_deal_min_ago": last_deal_min_ago,
         }
 
-    async def signals_for_verification(self, source: str, hours: int = 48) -> list[SnipeSignal]:
-        """Недавние сигналы источника для перепроверки (свежие первыми)."""
+    async def signals_for_verification(
+        self, source: str, hours: int = 48, *, oldest_first: bool = False
+    ) -> list[SnipeSignal]:
+        """Сигналы источника для перепроверки за окно ``hours``.
+
+        ``oldest_first`` — старейшие первыми: перепроверка ленты берет их
+        ротационными батчами, и без этого зомби-лот из 2025-го отрезался бы
+        limit'ом «свежих 200» и проверялся бы в последнюю очередь.
+        """
         cutoff = datetime.utcnow() - timedelta(hours=hours)
+        order = SnipeSignal.created_at.asc() if oldest_first else SnipeSignal.created_at.desc()
         async with self.session() as session:
             result = await session.execute(
                 select(SnipeSignal)
                 .where(SnipeSignal.source == source, SnipeSignal.created_at >= cutoff)
-                .order_by(SnipeSignal.created_at.desc())
+                .order_by(order, SnipeSignal.id.asc() if oldest_first else SnipeSignal.id.desc())
                 .limit(200)
             )
             rows = list(result.scalars().all())
@@ -404,13 +474,15 @@ class Database:
         discount_pct: float,
         net_profit_ton: float,
         floor_price: float | None = None,
+        floor_sources: str | None = None,
     ) -> bool:
         """Обновляет цены карточки после живой перепроверки лота.
 
         Лот жив, но цена на маркете уехала (продавец снизил или чуть
         поднял): карточка должна показывать реальную цену, а не
         замороженную на момент скана. ``floor_price`` обновляется, когда
-        уехал сам эталон (флор коллекции/модели). True — строка найдена.
+        уехал сам эталон (флор коллекции/модели); ``floor_sources`` — JSON
+        якорей флора модели, каким он получился на сверке. True — строка найдена.
         """
         async with self.session() as session:
             signal = await session.get(SnipeSignal, signal_id)
@@ -421,6 +493,8 @@ class Database:
             signal.net_profit_ton = round(float(net_profit_ton), 2)
             if floor_price is not None:
                 signal.floor_price = round(float(floor_price), 2)
+            if floor_sources is not None:
+                signal.floor_sources = floor_sources
         return True
 
     async def prune_snipe_signals(self, retention_hours: int = 24) -> int:

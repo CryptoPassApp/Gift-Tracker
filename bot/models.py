@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -108,8 +108,16 @@ class SnipeSignal(Base):
     model: Mapped[str | None] = mapped_column(String(64), nullable=True)
     backdrop: Mapped[str | None] = mapped_column(String(64), nullable=True)
     symbol: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # На чем основан floor_price: "collection" или "model:<имя>".
+    # На чем основан floor_price: "collection", "model:<имя>" (датасет, только
+    # Plush Pepe) или "model_floor:<имя>" — флор модели по площадкам.
     floor_basis: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    # Базис "model_floor:...": сколько других лотов этой же модели на Portals
+    # стоит дороже — мера того, насколько эталон не одинок.
+    model_others: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Базис "model_floor:...": JSON якорей флора модели — аски Portals и
+    # Fragment, средняя цена продаж — чтобы карточка и пуш называли, чем
+    # именно посчитана выгода.
+    floor_sources: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Аукцион: deal_price = текущая ставка (растет), не цена покупки.
     is_auction: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     auction_end_ts: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -269,3 +277,21 @@ class ReferralReward(Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<ReferralReward ref={self.referrer_user_id} +{self.days_awarded}d {self.payment_ref}>"
+
+
+class PushLog(Base):
+    """Журнал отправленных HOT-пушей.
+
+    Переживает рестарт процесса (в отличие от in-memory счётчиков): из
+    него считаются кулдаун на подарок и часовой потолок. Иначе каждый
+    рестарт бота начинал новую пачку пушей тем же пользователям.
+    """
+
+    __tablename__ = "push_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    gift_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False, index=True)
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<PushLog {self.gift_name!r} {self.created_at}>"

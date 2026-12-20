@@ -20,20 +20,23 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import random
 import re
 import statistics
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from html import unescape
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 import httpx
 
 from bot.config import Settings
+from bot.services.getgems_api import GetgemsAPI
 
 logger = logging.getLogger(__name__)
 
@@ -253,10 +256,15 @@ PORTALS_ITEM_URL = "https://t.me/portals_market_bot/market?startapp=gift_{id}"
 # MRKT: REST-апи их Mini App (доступно без Cloudflare, нужна сессия по initData).
 MRKT_API_BASE = "https://api.tgmrkt.io"
 
+# Getgems: официальный public-api. basic-info — ЕДИНСТВЕННЫЙ keyless-эндпоинт
+# (on-sale/updates требуют Authorization), отдаёт живой floor в TON и sales_count.
+GETGEMS_PUBLIC_API = "https://api.getgems.io/public-api"
+
 # Fragment (официальная площадка Telegram): аукционы подарков. Страницы
 # читаются серверно с браузерным UA (API закрыт). Активный аукцион в сетке
 # несет <time datetime> — время конца, и текущую ставку в icon-ton.
 FRAGMENT_AUCTIONS_URL = "https://fragment.com/gifts/{slug}?filter=auction"
+FRAGMENT_SALES_URL = "https://fragment.com/gifts/{slug}?filter=sale"
 FRAGMENT_BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)"
 )
@@ -343,6 +351,18 @@ class Lot:
     model: str | None = None
     backdrop: str | None = None
     symbol: str | None = None
+    # Флор модели снайпер-лота (сканер Portals): минимум из асков модели по
+    # площадкам (Getgems, Portals без самого лота, Fragment) и цены продаж; число
+    # других лотов модели на Portals — в model_ref_others. Заполнен только
+    # у лота, который встал ниже этого флора, — reference_price поднимает
+    # эталон до него для любой коллекции.
+    model_ref_price: float | None = None
+    model_ref_others: int | None = None
+    # Из чего собран model_ref_price: минимумы активных ask по площадкам и
+    # средняя цена продаж модели; последние продажи Fragment идут отдельно.
+    # Пример: {"portals": TON, "getgems": TON, "fragment": TON,
+    # "sale": TON, "recent_sales": [{"date": ..., "price": ...}]}.
+    model_ref_sources: dict[str, Any] | None = None
     # Аукционный лот: price — ТЕКУЩАЯ ставка (или минимальная), покупкой
     # она не является; выигрывает тот, кто перебил всех к концу таймера.
     is_auction: bool = False
@@ -351,7 +371,7 @@ class Lot:
 
 @dataclass
 class TraitPrices:
-    """Флоры по атрибутам одной коллекции из датасета TelegramGifts.
+    """Цены моделей, фонов и символов одной коллекции.
 
     ``models`` — цена флора для каждой модели (Model), ``backdrops`` и
     ``symbols`` — для фонов и символов. Источник обновляется независимо
@@ -384,6 +404,7 @@ class MarketAPI:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._getgems_api = GetgemsAPI(settings)
         self._cache_ttl = settings.MARKET_CACHE_TTL_SEC
         self._floors_cache: dict[str, dict[str, Any]] | None = None
         self._floors_cached_at: float = 0.0
@@ -409,6 +430,10 @@ class MarketAPI:
         # TonAPI: троттлинг запросов и пауза после 429 (анонимный лимит — сутки).
         self._tonapi_next_request_at: float = 0.0
         self._tonapi_cooldown_until: float = 0.0
+        # Время консенсуса TON (gen_utime мастерчейна) — для сверки end_time
+        # аукционов: кэш 60с, чтобы не слать лишний запрос на каждую карточку.
+        self._chain_now_utime: float = 0.0
+        self._chain_now_at: float = 0.0
         # Адреса коллекций из реестра Tonkeeper и курсор обхода коллекций.
         self._collection_index: dict[str, dict[str, Any]] = {}
         self._collection_index_updated_at: float = 0.0
@@ -419,6 +444,35 @@ class MarketAPI:
         self._portals_cached_at: float = 0.0
         self._portals_floors: dict[str, float] = {}
         self._portals_floors_at: float = 0.0
+        # Portals: сканер «лот ниже соседних лотов своей модели». Находки
+        # копятся в очереди до следующего прохода движка.
+        self._portals_ladder_pending: dict[str, Lot] = {}
+        self._portals_collections: dict[str, dict[str, str]] = {}  # slug -> {id, name}
+        self._portals_collections_at: float = 0.0
+        self._portals_model_table: dict[str, float] = {}           # "slug|model" -> флор
+        self._portals_model_table_at: float = 0.0
+        # Таблица детектора хранит также исчезнувшие лоты. Калькулятору
+        # нужны только текущие предложения с датой снимка каждой коллекции.
+        self._portals_model_quotes: dict[str, tuple[float, dict[str, float]]] = {}
+        # Слаг последней обойдённой коллекции (не номер: список растёт при старте).
+        self._portals_sweep_last: str = ""
+        self._portals_next_request_at: float = 0.0
+        self._portals_cooldown_until: float = 0.0
+        self._portals_cooldown_warned: bool = False
+        # Кросс-маркет флор модели: (gift, model) -> якоря Fragment и время.
+        self._fragment_model_anchors: dict[tuple[str, str], dict[str, Any]] = {}
+        self._fragment_model_next_request_at: float = 0.0
+        # Живые флоры Getgems из публичного public-api (basic-info, без ключа):
+        # датасет замораживается и занижает эталон на 30-70% — сверяемся с
+        # живым рынком. Ротация по коллекциям, TTL на коллекцию.
+        self._getgems_floors: dict[str, float] = {}
+        self._getgems_floors_at: dict[str, float] = {}
+        self._getgems_floors_cursor: int = 0
+        self._getgems_next_request_at: float = 0.0
+        # Снапшоты эталона для поиска сделок: (gift, source) -> (floor, ts).
+        # Живой флор обновляется каждые пару минут, а самый дешёвый лот
+        # стоит РОВНО на флоре — без лага эталона лента структурно пустая.
+        self._ref_snapshots: dict[tuple[str, str], tuple[float, float]] = {}
         # Картинки моделей из листингов Portals: "Gift|model" -> photo_url.
         self._portal_model_images: dict[str, str] = {}
         # Кэп-предупреждения уже показанные: (gift, model) — иначе при каждом
@@ -428,6 +482,10 @@ class MarketAPI:
         self._fragment_cache: list[Lot] | None = None
         self._fragment_cached_at: float = 0.0
         self._fragment_cursor: int = 0
+        # Лоты Fragment Fix-Price (filter=sale): тот же механизм ротации.
+        self._fragment_sales_cache: list[Lot] | None = None
+        self._fragment_sales_cached_at: float = 0.0
+        self._fragment_sales_cursor: int = 0
         # Официальные рендеры моделей из датасета (models/<gift>/config.json):
         # gift -> {model_casefold: webp_url}. Негативный результат кэшируется {}.
         self._dataset_model_images: dict[str, dict[str, str]] = {}
@@ -510,6 +568,12 @@ class MarketAPI:
                         await self._merge_portals_floors(floors)
                     except Exception:  # noqa: BLE001 — Portals не должен ломать флоры
                         logger.exception("Portals floors merge failed")
+                    try:
+                        # Живой флор Getgems (public-api basic-info): датасет
+                        # отстал на месяц и занижает эталон — лента пустая.
+                        await self._merge_getgems_live_floors(floors)
+                    except Exception:  # noqa: BLE001 — Getgems не должен ломать флоры
+                        logger.exception("Getgems live floors merge failed")
                 if floors is None:
                     # Реальные данные не подменяем демо: лучше отдать прошлый
                     # снимок или пусто, чем показывать выдуманные цены.
@@ -557,6 +621,9 @@ class MarketAPI:
         # Portals: публичный API Mini App, ключ не нужен.
         if "portals" in enabled:
             lots.extend(await self._fetch_portals_listings())
+            # Находки фонового сканера «ниже соседних лотов своей модели»
+            # (запускается вместе с движком; вне движка очередь пуста).
+            lots.extend(self.drain_portals_ladder_lots())
 
         if source in {"giftdataset", "real", "getgems"}:
             # Реальный поток: sale-лоты Getgems через TonAPI (без токенов).
@@ -564,6 +631,10 @@ class MarketAPI:
             # Аукционы Fragment (официальная площадка Telegram): скрейп
             # сетки filter=auction, ротация по слагам, без ключей.
             lots.extend(await self._fetch_fragment_auctions())
+            # Фикс-цены Fragment (filter=sale): единственный поток обычных
+            # (не-аукционных) лотов, которых нет ни на Portals (всё на
+            # флоре), ни на Getgems в скане (срез — минт-порядок).
+            lots.extend(await self._fetch_fragment_sales())
         else:
             # Демо-поток: только когда MARKET_SOURCE=mock.
             lots.extend(self._mock_listings(source="getgems"))
@@ -868,14 +939,17 @@ class MarketAPI:
             return self._portals_floors
 
         result: dict[str, float] = {}
-        for slug, raw in (payload.get("floorPrices") or {}).items():
+        raw_floors = payload.get("floorPrices") or {}
+        if any(not self._gift_by_slug(str(slug)) for slug in raw_floors):
+            await self._portals_collection_list()
+        for slug, raw in raw_floors.items():
             try:
                 value = float(raw)
             except (TypeError, ValueError):
                 continue
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 continue
-            gift = self._gift_by_slug(str(slug))
+            gift = self._gift_by_slug(str(slug)) or (self._portals_collections.get(slug) or {}).get("name")
             if gift:
                 result[gift] = round(value, 2)
         self._portals_floors = result
@@ -889,10 +963,132 @@ class MarketAPI:
         for gift_name, floor in portals.items():
             info = floors.get(gift_name)
             if not info:
-                continue
+                # Новые коллекции появляются в Portals раньше датасета.
+                slug = next((s for s, c in self._portals_collections.items() if c["name"] == gift_name), None)
+                if not slug or not re.fullmatch(r"[a-z0-9]+", slug):
+                    continue
+                address = (self._collection_index.get(gift_name) or {}).get("address")
+                info = {
+                    "floor": floor, "change_24h": None, "liquidity": _liquidity_for(gift_name),
+                    "image": f"https://nft.fragment.com/collection/{slug}.webp",
+                    "address": address, "market_floors": {"portals": floor},
+                }
+                self._catalog[gift_name] = {
+                    **info, "name": gift_name, "asset": gift_name, "short_name": slug,
+                    "fragment_slug": slug, "base_floor": floor, "address_verified": bool(address),
+                }
+                floors[gift_name] = info
             market_floors = dict(info.get("market_floors") or {})
             market_floors["portals"] = round(float(floor), 2)
             info["market_floors"] = market_floors
+            self._recompute_global_floor(gift_name, info)
+
+    # ------------------------------------------------------------------
+    # Живые флоры Getgems (public-api basic-info, без ключа)
+    # ------------------------------------------------------------------
+    async def _fetch_getgems_floor(self, address: str) -> float | None:
+        """Живой флор коллекции Getgems (TON) из public-api basic-info.
+
+        Keyless-эндпоинт официального API. None — сеть/ошибка/неизвестный
+        адрес: флор не трогаем, остаётся датасетный (мёртвый, но лучше нуля).
+        """
+        friendly = friendly_address(address)
+        if not friendly or ":" in friendly:
+            return None
+        url = f"{GETGEMS_PUBLIC_API}/v1/collection/basic-info/{friendly}"
+        try:
+            async with httpx.AsyncClient(
+                timeout=12.0, headers={"User-Agent": "GiftTracker/1.0"}
+            ) as client:
+                resp = await client.get(url)
+        except httpx.HTTPError as exc:
+            logger.debug("Getgems basic-info failed for %s (%s)", friendly[:16], exc)
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            floor = float(((resp.json().get("response") or {}).get("floor")) or 0.0)
+        except (ValueError, TypeError):
+            return None
+        return floor if floor > 0 else None
+
+    async def _merge_getgems_live_floors(self, floors: dict[str, dict[str, Any]]) -> None:
+        """Перекрывает getgems-флор датасета ЖИВЫМ флором Getgems.
+
+        Датасет ssamy2 обновлялся последний раз 18.11: флоры занижены на
+        30-70% (Ice Creams: датасет 4.78 против живых 6.99), из-за чего
+        скан считает ВСЕ лоты «дороже эталона» и лента месяцами пустая.
+        Ротация: N коллекций за проход, флор каждой обновляется раз в
+        GETGEMS_FLOORS_TTL_SEC. Пока живого нет — остаётся датасетный.
+        """
+        # 1) Накатываем ВСЕ уже известные живые флоры: каталог из датасета
+        # пересобирается каждые GIFTDATASET_TTL_SEC и стирает их — без
+        # пере-наката через 2 минуты все коллекции снова с замороженным
+        # эталоном и лента опять пустая.
+        for known_name, known_floor in self._getgems_floors.items():
+            info = floors.get(known_name)
+            if not info:
+                continue
+            market_floors = dict(info.get("market_floors") or {})
+            market_floors["getgems"] = round(float(known_floor), 2)
+            info["market_floors"] = market_floors
+            self._recompute_global_floor(known_name, info)
+
+        # 2) Добираем ротацией недостающие (N коллекций за проход).
+        now = time.monotonic()
+        per_pass = max(1, int(self.settings.GETGEMS_FLOORS_PER_PASS))
+        ttl = float(self.settings.GETGEMS_FLOORS_TTL_SEC)
+        names = [name for name, info in floors.items() if info.get("address")]
+        if not names:
+            return
+        start = self._getgems_floors_cursor % len(names)
+        candidates: list[str] = []
+        # Просматриваем не более 4*per_pass кандидатов: свежие пропускаем,
+        # чтобы курсор не застревал на коллекциях, обновлённых минуту назад.
+        for i in range(min(len(names), per_pass * 4)):
+            name = names[(start + i) % len(names)]
+            if now - self._getgems_floors_at.get(name, 0.0) >= ttl:
+                candidates.append(name)
+            if len(candidates) >= per_pass:
+                break
+        for name in candidates:
+            delay = self._getgems_next_request_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._getgems_next_request_at = (
+                time.monotonic() + float(self.settings.GETGEMS_FLOORS_MIN_INTERVAL_SEC)
+            )
+            address = str((floors.get(name) or {}).get("address") or "")
+            floor = await self._fetch_getgems_floor(address)
+            self._getgems_floors_at[name] = time.monotonic()
+            if floor is None:
+                continue
+            self._getgems_floors[name] = floor
+            info = floors.get(name)
+            if not info:
+                continue
+            market_floors = dict(info.get("market_floors") or {})
+            market_floors["getgems"] = round(floor, 2)
+            info["market_floors"] = market_floors
+            self._recompute_global_floor(name, info)
+        self._getgems_floors_cursor = (start + len(candidates)) % len(names)
+
+    def _recompute_global_floor(self, gift_name: str, info: dict[str, Any]) -> None:
+        """Общий флор = min ЖИВЫХ флоров (getgems/portals).
+
+        Замороженные tgmrkt-флоры (MRKT закрыт с 25.11) и датасетный
+        floor_price не участвуют: иначе общий флор снова занижен и сделки
+        исчезают. Если живых нет — оставляем датасетный floor как fallback.
+        """
+        live: list[float] = []
+        g = self._getgems_floors.get(gift_name)
+        p = self._portals_floors.get(gift_name)
+        if g and float(g) > 0:
+            live.append(float(g))
+        if p and float(p) > 0:
+            live.append(float(p))
+        if live:
+            info["floor"] = round(min(live), 2)
 
     def _parse_portals_items(self, items: list[dict[str, Any]]) -> list[Lot]:
         """Листинги Portals -> Lot (цена, номер, модель/фон/символ, картинка)."""
@@ -954,11 +1150,22 @@ class MarketAPI:
         аукциона = текущая ставка), поэтому единственный способ понять, что
         сделка устарела — переспросить сам предмет: статус и живую цену.
         None = сеть/API недоступны (наугад ничего не удаляем).
+
+        Запрос идёт в общем темпе Portals (PORTALS_LADDER_REQUEST_INTERVAL_SEC):
+        сверка ленты переспрашивает карточки подряд, а без паузы Portals
+        отвечает 429 и сверка молча не находит ни одной живой сделки.
         """
+        if not await self._portals_wait():
+            return None
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(
+                timeout=10.0, headers={"User-Agent": "GiftTracker/1.0"}
+            ) as client:
                 resp = await client.get(f"{self.settings.PORTALS_API_BASE}/nfts/{item_id}")
         except httpx.HTTPError:
+            return None
+        if resp.status_code == 429:
+            self._portals_note_rate_limit()
             return None
         if resp.status_code != 200:
             return None
@@ -967,6 +1174,659 @@ class MarketAPI:
         except ValueError:
             return None
         return data if isinstance(data, dict) else None
+
+    # ------------------------------------------------------------------
+    # Portals: лот ниже флора своей модели по площадкам (снайпер)
+    # ------------------------------------------------------------------
+    def _portals_in_cooldown(self) -> bool:
+        return time.monotonic() < self._portals_cooldown_until
+
+    def _portals_note_rate_limit(self) -> None:
+        """429 от Portals: общий темп делит лимит со сканером — отдыхаем."""
+        pause = float(self.settings.PORTALS_LADDER_COOLDOWN_ON_429_SEC)
+        self._portals_cooldown_until = time.monotonic() + pause
+        if not self._portals_cooldown_warned:
+            self._portals_cooldown_warned = True
+            logger.warning("Portals rate limit (429) — requests paused %.0fs", pause)
+
+    async def _portals_wait(self) -> bool:
+        """Общий темп запросов сканера к Portals; False = отдыхаем после 429."""
+        now = time.monotonic()
+        if now < self._portals_cooldown_until:
+            return False
+        delay = self._portals_next_request_at - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self._portals_next_request_at = (
+            time.monotonic() + float(self.settings.PORTALS_LADDER_REQUEST_INTERVAL_SEC)
+        )
+        return True
+
+    async def _portals_get(
+        self, path: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """GET к API Portals. None = сеть/ошибка/лимит — вызвавший ничего не меняет."""
+        if not await self._portals_wait():
+            return None
+        try:
+            async with httpx.AsyncClient(
+                timeout=15.0, headers={"User-Agent": "GiftTracker/1.0"}
+            ) as client:
+                resp = await client.get(
+                    f"{self.settings.PORTALS_API_BASE}{path}", params=params
+                )
+        except httpx.HTTPError as exc:
+            logger.debug("Portals %s failed (%s)", path, exc)
+            return None
+        if resp.status_code == 429:
+            self._portals_note_rate_limit()
+            return None
+        self._portals_cooldown_warned = False
+        if resp.status_code != 200:
+            logger.debug("Portals %s HTTP %s", path, resp.status_code)
+            return None
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    async def _portals_collection_list(self) -> dict[str, dict[str, str]]:
+        """Каталог коллекций Portals (slug -> {id, name}); кэш как у реестра адресов."""
+        now = time.monotonic()
+        if self._portals_collections and (
+            now - self._portals_collections_at
+        ) < self.settings.COLLECTION_INDEX_TTL_SEC:
+            return self._portals_collections
+        result: dict[str, dict[str, str]] = {}
+        for offset in (0, 150):
+            data = await self._portals_get("/collections", {"limit": 150, "offset": offset})
+            if data is None:
+                break
+            rows = data.get("collections") or []
+            for row in rows:
+                if isinstance(row, dict) and row.get("id") and row.get("short_name"):
+                    result[str(row["short_name"])] = {
+                        "id": str(row["id"]),
+                        "name": str(row.get("name") or ""),
+                    }
+            if len(rows) < 150:
+                break
+        if result:
+            self._portals_collections = result
+            self._portals_collections_at = now
+        return self._portals_collections
+
+    def _portals_gift_slugs(self) -> list[str]:
+        """Слаги коллекций Portals, которые есть в нашем каталоге."""
+        return [
+            slug
+            for slug, col in self._portals_collections.items()
+            if self._gift_by_name(col["name"])
+        ]
+
+    def _portals_collection_for_gift(self, gift_name: str) -> dict[str, str] | None:
+        for col in self._portals_collections.values():
+            if self._gift_by_name(col["name"]) == gift_name:
+                return col
+        return None
+
+    def _store_portals_quotes(self, slug: str, info: dict[str, Any]) -> dict[str, float]:
+        """Кэшируем только текущие предложения, без пропавших лотов."""
+        quotes: dict[str, float] = {}
+        for row in info.get("models") or []:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip()
+            try:
+                floor = float(row.get("floor_price"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if name and math.isfinite(floor) and floor > 0:
+                quotes[name] = floor
+        self._portals_model_quotes[slug] = (time.monotonic(), quotes)
+        return quotes
+
+    async def _fetch_portals_model_table(self) -> dict[str, float] | None:
+        """Снимок флоров всех моделей каталога: "slug|model" -> TON.
+
+        None — снимок не состоялся (сеть, лимит): прошлый снимок остаётся
+        базой сравнения, иначе падения между снимками потеряются. Кусок,
+        который не доставнулся, тоже не стирает базу — его флоры берутся
+        из прошлого снимка.
+        """
+        slugs = self._portals_gift_slugs()
+        if not slugs:
+            return None
+        chunk = max(1, int(self.settings.PORTALS_LADDER_TABLE_CHUNK))
+        table: dict[str, float] = {}
+        for start in range(0, len(slugs), chunk):
+            data = await self._portals_get(
+                "/collections/filters",
+                {"short_names": ",".join(slugs[start : start + chunk])},
+            )
+            if data is None:
+                if self._portals_in_cooldown():
+                    return None
+                continue
+            for slug, info in (data.get("collections") or {}).items():
+                if not isinstance(info, dict):
+                    continue
+                for name, floor in self._store_portals_quotes(slug, info).items():
+                    table[f"{slug}|{name}"] = floor
+        if not table:
+            return None
+        for key, floor in self._portals_model_table.items():
+            table.setdefault(key, floor)
+        return table
+
+    @staticmethod
+    def _portals_row_model(row: dict[str, Any]) -> str | None:
+        for attr in row.get("attributes") or []:
+            if isinstance(attr, dict) and attr.get("type") == "model" and attr.get("value"):
+                return str(attr["value"])
+        return None
+
+    @staticmethod
+    def _portals_lot_id(marketplace_url: str) -> str:
+        """id лота Portals из его deep-link (пусто — ссылка не нашего формата)."""
+        match = re.search(r"startapp=gift_([0-9a-fA-F-]{36})", str(marketplace_url or ""))
+        return match.group(1).lower() if match else ""
+
+    @staticmethod
+    def _portals_listed_ts(row: dict[str, Any]) -> float:
+        """Unix-время выставления лота (Portals ``listed_at``); 0.0 — неизвестно."""
+        raw = str(row.get("listed_at") or "").strip()
+        if not raw:
+            return 0.0
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return 0.0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+
+    def _ladder_lots(self, rows: list[dict[str, Any]]) -> list[Lot]:
+        """Кандидаты снайпера из выдачи «дешёвые сначала».
+
+        Кандидат — самый дешёвый лот своей модели, ниже ближайшего из
+        минимум PORTALS_LADDER_MIN_OTHERS других лотов этой модели на порог
+        снайпера. Это только триггер: цена соседа на одном рынке ещё не флор
+        модели (тонкий рынок = хотелки), эталон кандидату собирает
+        ``_ladder_deals`` по площадкам и продажам.
+        """
+        threshold = float(self.settings.SNIPER_THRESHOLD_PCT)
+        min_others = max(1, int(self.settings.PORTALS_LADDER_MIN_OTHERS))
+        by_model: dict[tuple[str, str], list[Lot]] = {}
+        for lot in self._parse_portals_items(rows):
+            if lot.model:
+                by_model.setdefault((lot.gift_name, lot.model), []).append(lot)
+        undercuts: list[Lot] = []
+        for group in by_model.values():
+            group.sort(key=lambda lot: lot.price)
+            first, others = group[0], group[1:]
+            if len(others) < min_others or others[0].price <= 0:
+                continue
+            if (others[0].price - first.price) / others[0].price * 100 < threshold:
+                continue
+            first.model_ref_price = round(others[0].price, 2)
+            first.model_ref_others = len(others)
+            undercuts.append(first)
+        return undercuts
+
+    async def _ladder_deals(self, rows: list[dict[str, Any]]) -> list[Lot]:
+        """Кандидаты лестницы, подтверждённые обязательной книгой Getgems.
+
+        Сигнал формируется только при доступном минимуме Model из Getgems,
+        который агрегирует аски Portals/MRKT/Getgems. Fragment asks и реальные
+        продажи модели уточняют этот минимум; недоступный Getgems — пропуск.
+        """
+        threshold = float(self.settings.SNIPER_THRESHOLD_PCT)
+        deals: list[Lot] = []
+        for lot in self._ladder_lots(rows):
+            reference = await self.model_floor_reference(
+                lot.gift_name,
+                str(lot.model),
+                portals_ask=lot.model_ref_price,
+                others=lot.model_ref_others,
+            )
+            floor = float((reference or {}).get("ref") or 0.0)
+            if reference is None or floor <= 0:
+                continue  # данные не достались — проверим следующим обходом
+            if not reference.get("confirmed") or not reference.get("getgems"):
+                continue
+            if (floor - lot.price) / floor * 100 < threshold:
+                continue  # дешевле соседей на Portals, но не дешевле рынка
+            lot.model_ref_price = floor
+            lot.model_ref_sources = reference
+            deals.append(lot)
+        return deals
+
+    @staticmethod
+    def describe_floor_sources(sources: dict[str, Any] | None) -> str:
+        """Якоря флора модели одной строкой для журнала сканера."""
+        if not sources:
+            return ""
+        parts = []
+        for key in ("portals", "getgems", "fragment", "sale"):
+            price = sources.get(key)
+            if price:
+                parts.append(f"{key} {float(price):g}")
+        return " · ".join(parts)
+
+    def _queue_ladder_lot(self, lot: Lot) -> bool:
+        """Первая находка задаёт эталон: повторная сверка не затирает его соседом подешевле.
+
+        True — лот новый (ещё не ждал движка), False — уже стоит в очереди.
+        """
+        if lot.marketplace_url in self._portals_ladder_pending:
+            return False
+        self._portals_ladder_pending[lot.marketplace_url] = lot
+        while len(self._portals_ladder_pending) > 500:
+            self._portals_ladder_pending.pop(next(iter(self._portals_ladder_pending)))
+        logger.info(
+            "Portals model undercut: %s %s / %s — %.2f TON vs model floor %.2f TON (%s)",
+            lot.gift_name,
+            lot.lot_number,
+            lot.model,
+            lot.price,
+            float(lot.model_ref_price or 0.0),
+            self.describe_floor_sources(lot.model_ref_sources),
+        )
+        return True
+
+    def drain_portals_ladder_lots(self) -> list[Lot]:
+        """Забирает находки сканера, накопленные с прошлого прохода движка."""
+        lots = list(self._portals_ladder_pending.values())
+        self._portals_ladder_pending.clear()
+        return lots
+
+    # ------------------------------------------------------------------
+    # Флор модели по площадкам: Getgems, Portals и Fragment
+    # ------------------------------------------------------------------
+    def _fragment_slug_for_gift(self, gift_name: str) -> str | None:
+        """Слаг коллекции на Fragment (каталог датасета, иначе пресет)."""
+        info = (self._catalog or {}).get(gift_name) or {}
+        slug = info.get("fragment_slug") or (GIFT_PRESETS.get(gift_name) or {}).get("fragment_slug")
+        return str(slug) if slug else None
+
+    async def _fragment_model_wait(self) -> None:
+        """Темп запросов страниц моделей Fragment (страницы по ~600 КБ)."""
+        delay = self._fragment_model_next_request_at - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self._fragment_model_next_request_at = (
+            time.monotonic() + float(self.settings.FRAGMENT_MODEL_REQUEST_DELAY_SEC)
+        )
+
+    @staticmethod
+    def _fragment_grid_rows(html: str, slug: str, model: str) -> list[tuple[int, float, str, str]]:
+        """Сетка Fragment -> [(номер, TON, дата, статус)]; без цены — 0.0.
+
+        Статус: "sale" — лот в продаже (tm-status-avail, «For sale»; таймер
+        аукциона рядом с ценой покупке не мешает — на странице «Buy for»),
+        "sold" — продан. Неизвестные статусы пропускаем. Дата — datetime тега <time>.
+        """
+        rows: list[tuple[int, float, str, str]] = []
+        item_re = re.compile(
+            r'<a href="/gift/' + re.escape(slug) + r'-(\d+)\?([^"]*)" class="tm-grid-item">(.*?)</a>',
+            re.S,
+        )
+        for num, query, body in item_re.findall(html):
+            # При проигнорированном фильтре Fragment возвращает всю коллекцию.
+            # В каждой ссылке должен остаться ровно один выбранный Model.
+            filters = parse_qs(unescape(query), keep_blank_values=True).get("attr[Model]", [])
+            if len(filters) != 1:
+                continue
+            try:
+                if json.loads(filters[0]) != [model]:
+                    continue
+            except ValueError:
+                continue
+            price_match = re.search(r'icon-ton">\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*<', body)
+            date_match = re.search(r'<time datetime="([^"]+)"', body)
+            try:
+                price = float(price_match.group(1).replace(",", "")) if price_match else 0.0
+            except ValueError:
+                price = 0.0
+            if re.search(r'tm-status-avail">\s*For sale\s*<', body):
+                status = "sale"
+            elif re.search(r'tm-status-unavail">\s*Sold\s*<', body):
+                status = "sold"
+            else:
+                continue
+            rows.append((int(num), price, (date_match.group(1) if date_match else ""), status))
+        return rows
+
+    async def _fetch_fragment_model_page(
+        self, slug: str, model: str, *, sold: bool
+    ) -> list[tuple[int, float, str, str]] | None:
+        """Страница модели на Fragment: в продаже (дешёвые сначала) или проданные (свежие сначала).
+
+        Фильтр модели сайт передаёт JSON-массивом — ``attr[Model]=["Krueger"]``;
+        голое имя Fragment молча игнорирует и отдаёт всю коллекцию.
+        None — сеть/ошибка страницы.
+        """
+        params: dict[str, str] = {"attr[Model]": json.dumps([model])}
+        params.update({"filter": "sold", "sort": "ending"} if sold else {"filter": "sale", "sort": "price_asc"})
+        await self._fragment_model_wait()
+        try:
+            async with httpx.AsyncClient(
+                timeout=20.0, headers={"User-Agent": FRAGMENT_BROWSER_UA}
+            ) as client:
+                resp = await client.get(f"https://fragment.com/gifts/{slug}", params=params)
+        except httpx.HTTPError as exc:
+            logger.debug("Fragment model page %s/%s failed (%s)", slug, model, exc)
+            return None
+        if resp.status_code != 200:
+            logger.debug("Fragment model page %s/%s HTTP %s", slug, model, resp.status_code)
+            return None
+        return self._fragment_grid_rows(resp.text, slug, model)
+
+    async def _fetch_fragment_model_anchors(self, gift_name: str, model: str) -> dict[str, Any] | None:
+        """Якоря модели на Fragment: {"fragment": аск, "sales": [(день, TON)]}.
+
+        ``fragment`` = самый дешёвый лот модели в продаже (0.0 — лотов нет);
+        ``sales`` — продажи модели, свежие первыми. None — данные не достались
+        (нет слага, сеть, лимит); неудача кэшируется на минуту, чтобы не
+        долбить недоступный хост каждым кандидатом.
+        """
+        key = (gift_name, model)
+        now = time.monotonic()
+        cached = self._fragment_model_anchors.get(key)
+        if cached:
+            ttl = 60.0 if cached.get("failed") else float(self.settings.MODEL_FLOOR_CACHE_SEC)
+            if now - cached["ts"] < ttl:
+                return None if cached.get("failed") else cached
+        slug = self._fragment_slug_for_gift(gift_name)
+        if not slug:
+            return None
+        asks = await self._fetch_fragment_model_page(slug, model, sold=False)
+        sold_rows = await self._fetch_fragment_model_page(slug, model, sold=True)
+        if asks is None and sold_rows is None:
+            anchors: dict[str, Any] = {"ts": now, "failed": True}
+        else:
+            # Сначала сортируем по моменту сделки. Сортировка по дню и цене
+            # выводила самую дорогую продажу дня вместо последней.
+            dated_sales = []
+            for _, price, stamp, status in sold_rows or []:
+                if status != "sold" or not math.isfinite(price) or price <= 0 or not stamp:
+                    continue
+                try:
+                    moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                dated_sales.append((moment.astimezone(timezone.utc), price))
+            dated_sales.sort(key=lambda pair: pair[0], reverse=True)
+            sales = [(moment.date().isoformat(), price) for moment, price in dated_sales]
+            anchors = {
+                "ts": now,
+                "fragment": min(
+                    (price for _, price, _, status in (asks or [])
+                     if status == "sale" and math.isfinite(price) and price > 0),
+                    default=0.0,
+                ),
+                "sales": sales,
+                "recent_sales": [
+                    {"date": day, "price": round(float(price), 2)}
+                    for day, price in sales[:3]
+                ],
+            }
+        if len(self._fragment_model_anchors) > 4000:
+            self._fragment_model_anchors = dict(
+                sorted(self._fragment_model_anchors.items(), key=lambda kv: -kv[1]["ts"])[:2000]
+            )
+        self._fragment_model_anchors[key] = anchors
+        return None if anchors.get("failed") else anchors
+
+    def _recent_sale_average(self, sales: list[tuple[str, float]]) -> float | None:
+        """Средняя цена продаж модели за окно; None — продаж меньше порога."""
+        window = int(self.settings.MODEL_SALE_WINDOW_DAYS)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=window - 1)).date().isoformat()
+        recent = [price for day, price in sales if day >= cutoff]
+        if len(recent) < int(self.settings.MODEL_SALE_MIN_POINTS):
+            return None
+        return sum(recent) / len(recent)
+
+    async def model_floor_reference(
+        self, gift_name: str, model: str, *, portals_ask: float | None, others: int = 0
+    ) -> dict[str, Any] | None:
+        """Флор модели по всей книге Getgems, Portals, Fragment и продажам.
+
+        Getgems обязателен: его минимум модели объединяет собственные и
+        off-chain листинги (включая Portals/MRKT). Если он недоступен, эталон
+        не строим — локальные соседи не могут подтвердить сами себя.
+        Fragment asks и продажи — дополнительные якори; даты и цены продаж
+        берутся со страницы конкретной модели, без атрибуции по всей коллекции.
+        """
+        if not model or not model.strip():
+            return None
+
+        catalog_info = (self._catalog or {}).get(gift_name) or {}
+        address = catalog_info.get("address")
+        if not address:
+            address = (self._collection_index.get(gift_name) or {}).get("address")
+        getgems = await self._getgems_api.model_floor(gift_name, model, address=address)
+        if getgems is None:
+            return None
+
+        getgems_floor = float(getgems.get("floor") or 0.0)
+        if not math.isfinite(getgems_floor) or getgems_floor <= 0:
+            return None
+        sources: dict[str, Any] = {
+            "portals": round(float(portals_ask), 2) if portals_ask else None,
+            "getgems": round(getgems_floor, 2),
+            "others": int(others or 0),
+        }
+        reference = getgems_floor
+        by = "getgems"
+        if portals_ask and 0 < float(portals_ask) < reference:
+            reference, by = float(portals_ask), "portals"
+
+        anchors = await self._fetch_fragment_model_anchors(gift_name, model)
+        if anchors is not None:
+            fragment = float(anchors.get("fragment") or 0.0)
+            if fragment > 0:
+                far_ask = fragment > reference * float(self.settings.MODEL_FLOOR_MARKET_RATIO)
+                if not far_ask:
+                    sources["fragment"] = round(fragment, 2)
+                    if fragment < reference:
+                        reference, by = fragment, "fragment"
+
+            recent_sales = list(anchors.get("recent_sales") or [])
+            if recent_sales:
+                sources["recent_sales"] = recent_sales[:3]
+
+            sale = self._recent_sale_average(list(anchors.get("sales") or []))
+            if sale is not None:
+                sources["sale"] = round(sale, 2)
+                capped = sale * (1.0 + float(self.settings.MODEL_SALE_TOLERANCE))
+                if capped < reference:
+                    reference, by = capped, "sale"
+
+        return {
+            **sources,
+            "ref": round(reference, 2),
+            "by": by,
+            "confirmed": True,
+        }
+
+    async def fetch_portals_model_ladder(
+        self, gift_name: str, model: str
+    ) -> list[tuple[float, str]] | None:
+        """Самые дешёвые лоты модели на Portals: [(цена, id)] — для сверки ленты.
+
+        None = сеть/лимит/нет коллекции — вызвавший ничего не удаляет.
+        """
+        col = self._portals_collection_for_gift(gift_name)
+        if col is None:
+            return None
+        data = await self._portals_get(
+            "/nfts/search",
+            {
+                "collection_ids": col["id"],
+                "filter_by_models": model,
+                "sort_by": "price asc",
+                "limit": 10,
+            },
+        )
+        if data is None:
+            return None
+        ladder: list[tuple[float, str]] = []
+        for row in data.get("results") or []:
+            if not isinstance(row, dict) or str(row.get("status") or "") != "listed":
+                continue
+            if self._portals_row_model(row) != model or not row.get("id"):
+                continue
+            try:
+                price = float(row.get("price"))
+            except (TypeError, ValueError):
+                continue
+            if price > 0:
+                ladder.append((price, str(row["id"])))
+        ladder.sort()
+        return ladder
+
+    async def _portals_diff_once(
+        self, previous: dict[str, float], current: dict[str, float]
+    ) -> int:
+        """Флор модели упал между снимками -> живая лестница этой модели."""
+        drop = float(self.settings.SNIPER_THRESHOLD_PCT) / 100.0
+        queued = 0
+        for key, floor in current.items():
+            if self._portals_in_cooldown():
+                break
+            old = previous.get(key)
+            if not old or old <= 0 or floor <= 0 or floor > old * (1.0 - drop):
+                continue
+            slug, _, model = key.partition("|")
+            col = self._portals_collections.get(slug)
+            if not col:
+                continue
+            data = await self._portals_get(
+                "/nfts/search",
+                {
+                    "collection_ids": col["id"],
+                    "filter_by_models": model,
+                    "sort_by": "price asc",
+                    "limit": 10,
+                },
+            )
+            rows = [
+                row
+                for row in ((data or {}).get("results") or [])
+                if isinstance(row, dict) and self._portals_row_model(row) == model
+            ]
+            for lot in await self._ladder_deals(rows):
+                if self._queue_ladder_lot(lot):
+                    queued += 1
+        return queued
+
+    async def _portals_sweep_once(self) -> int:
+        """Обход «самые дешёвые лоты коллекции»: свежие андеркаты моделей.
+
+        Ловит то, что прошло мимо снимков (бот стоял, лимит 429). Берёт
+        только лоты младше PORTALS_LADDER_SWEEP_FRESH_HOURS: залежалый
+        андеркат — это цена модели, а не скидка.
+        """
+        per_pass = int(self.settings.PORTALS_LADDER_SWEEP_PER_PASS)
+        if per_pass <= 0 or self._portals_in_cooldown():
+            return 0
+        slugs = self._portals_gift_slugs()
+        if not slugs:
+            return 0
+        # Курсор — слаг последней обходной коллекции, а не номер: при старте
+        # каталог подарков догружается минуту, список растёт под индексом и
+        # обход перескакивает (20.12: одна коллекция дважды за минуту).
+        if self._portals_sweep_last in slugs:
+            start = (slugs.index(self._portals_sweep_last) + 1) % len(slugs)
+        else:
+            start = 0
+        taken = [slugs[(start + i) % len(slugs)] for i in range(min(per_pass, len(slugs)))]
+        self._portals_sweep_last = taken[-1]
+        max_age = float(self.settings.PORTALS_LADDER_SWEEP_FRESH_HOURS) * 3600.0
+        queued = 0
+        for slug in taken:
+            if self._portals_in_cooldown():
+                break
+            col = self._portals_collections.get(slug)
+            if not col:
+                continue
+            data = await self._portals_get(
+                "/nfts/search",
+                {"collection_ids": col["id"], "sort_by": "price asc", "limit": 50},
+            )
+            now = time.time()
+            rows: list[dict[str, Any]] = []
+            fresh_ids: set[str] = set()
+            for row in (data or {}).get("results") or []:
+                if not isinstance(row, dict):
+                    continue
+                rows.append(row)
+                age = now - self._portals_listed_ts(row)
+                if 0 <= age <= max_age and row.get("id"):
+                    fresh_ids.add(str(row["id"]).lower())
+            # Событие — свежий лот; соседи по лестнице могут быть выставлены
+            # когда угодно (обычно днями раньше), иначе лестницы не бывает.
+            for lot in await self._ladder_deals(rows):
+                if self._portals_lot_id(lot.marketplace_url) not in fresh_ids:
+                    continue
+                if self._queue_ladder_lot(lot):
+                    queued += 1
+        return queued
+
+    async def portals_ladder_step(self) -> int:
+        """Один цикл сканера; возвращает число новых находок."""
+        enabled = {
+            source.strip().lower()
+            for source in self.settings.OFFER_SOURCES.split(",")
+            if source.strip()
+        }
+        if "portals" not in enabled:
+            return 0
+        if not await self._portals_collection_list():
+            return 0
+        found = 0
+        interval = float(self.settings.PORTALS_LADDER_TABLE_INTERVAL_SEC)
+        now = time.monotonic()
+        if self._portals_model_table_at == 0.0 or (now - self._portals_model_table_at) >= interval:
+            snapshot = await self._fetch_portals_model_table()
+            if snapshot is not None:
+                # База сравнивается только пока свежая: после долгого
+                # простоя «падения» — это уже залежалые лоты, их разбирает обход.
+                baseline_is_fresh = bool(self._portals_model_table) and (
+                    now - self._portals_model_table_at
+                ) <= interval * 5
+                if baseline_is_fresh:
+                    found += await self._portals_diff_once(self._portals_model_table, snapshot)
+                if self._portals_in_cooldown():
+                    # Сверка оборвалась — базу не подменяем, иначе часть
+                    # падений между снимками потеряется.
+                    return found
+                self._portals_model_table = snapshot
+                self._portals_model_table_at = time.monotonic()
+        found += await self._portals_sweep_once()
+        return found
+
+    async def run_portals_ladder_scanner(self) -> None:
+        """Фоновый цикл сканера; владелец таска — SniperEngine.run."""
+        logger.info("Portals model ladder scanner started")
+        while True:
+            try:
+                found = await self.portals_ladder_step()
+                if found:
+                    logger.info(
+                        "Portals model ladder: %d lot(s) below their model neighbours", found
+                    )
+            except asyncio.CancelledError:
+                logger.info("Portals model ladder scanner cancelled")
+                raise
+            except Exception:  # noqa: BLE001 — сканер не должен падать целиком
+                logger.exception("Portals model ladder step failed")
+            await asyncio.sleep(float(self.settings.PORTALS_LADDER_CYCLE_SLEEP_SEC))
 
     async def fetch_tonapi_item(self, item_address: str) -> dict[str, Any] | None:
         """Один NFT Getgems по адресу - для перепроверки ленты.
@@ -1036,7 +1896,14 @@ class MarketAPI:
         return result
 
     async def _fetch_portals_listings(self) -> list[Lot]:
-        """Свежие листинги Portals (до 50 за запрос, кэш на TTL)."""
+        """Свежие листинги Portals: N страниц по 50 лотов, дедуп по URL.
+
+        Первая страница /nfts/search отдаёт новейшие листинги — дешёвые
+        (ниже флора) сидят глубже, и раньше мы их физически не видели:
+        6 страниц = ~244 уникальных лота против ~47 с первой (проверено
+        24.11). Между страницами пауза, при 429 останавливаемся и берём
+        собранное; кэш на TTL.
+        """
         now = time.monotonic()
         if (
             self._portals_cache is not None
@@ -1045,28 +1912,58 @@ class MarketAPI:
             return self._portals_cache
         # Кэш ставим до запроса: после 429 следующая попытка — через TTL.
         self._portals_cached_at = now
+
+        pages = max(1, int(self.settings.PORTALS_LISTINGS_PAGES))
+        delay = float(self.settings.PORTALS_LISTINGS_PAGE_DELAY_SEC)
+        lots_by_url: dict[str, Lot] = {}
         try:
             async with httpx.AsyncClient(
                 timeout=15.0, headers={"User-Agent": "GiftTracker/1.0"}
             ) as client:
-                resp = await client.get(
-                    f"{self.settings.PORTALS_API_BASE}/nfts/search",
-                    params={"limit": self.settings.PORTALS_LISTINGS_LIMIT},
-                )
-                if resp.status_code == 429:
-                    logger.warning(
-                        "Portals rate limit (429) — retry after %.0fs",
-                        self.settings.PORTALS_LISTINGS_TTL_SEC,
-                    )
-                    return self._portals_cache or []
-                resp.raise_for_status()
-                payload = resp.json()
-        except (httpx.HTTPError, ValueError) as exc:
+                for page in range(1, pages + 1):
+                    try:
+                        resp = await client.get(
+                            f"{self.settings.PORTALS_API_BASE}/nfts/search",
+                            params={
+                                "limit": self.settings.PORTALS_LISTINGS_LIMIT,
+                                "page": page,
+                            },
+                        )
+                    except httpx.HTTPError:
+                        break
+                    if resp.status_code == 429:
+                        logger.warning(
+                            "Portals rate limit (429) on page %d — keep %d lot(s)",
+                            page,
+                            len(lots_by_url),
+                        )
+                        break
+                    if resp.status_code != 200:
+                        logger.warning(
+                            "Portals listings page %d HTTP %s", page, resp.status_code
+                        )
+                        break
+                    try:
+                        payload = resp.json()
+                    except ValueError:
+                        break
+                    for lot in self._parse_portals_items(payload.get("results") or []):
+                        lots_by_url.setdefault(lot.marketplace_url, lot)
+                    if page < pages and resp.status_code == 200:
+                        await asyncio.sleep(delay)
+        except httpx.HTTPError as exc:
             logger.warning("Portals listings fetch failed (%s)", exc)
-            return self._portals_cache or []
-        lots = self._parse_portals_items(payload.get("results") or [])
+
+        lots = list(lots_by_url.values())
+        if not lots and self._portals_cache:
+            # Полностью сеть легла: отдаём старый кэш, новую попытку — через TTL.
+            return self._portals_cache
         self._portals_cache = lots
-        logger.info("Portals listings: %d sale lot(s)", len(lots))
+        logger.info(
+            "Portals listings: %d unique sale lot(s) from %d page(s)",
+            len(lots),
+            pages,
+        )
         return lots
 
     def _scan_collections(self) -> list[tuple[str, str]]:
@@ -1298,15 +2195,159 @@ class MarketAPI:
         return any("auction" in i.lower() for i in interfaces)
 
     # ------------------------------------------------------------------
+    # Состояние Getgems-аукциона: принимаются ли ставки (get_sale_data)
+    # ------------------------------------------------------------------
+    async def _chain_now(self) -> float:
+        """Время консенсуса TON (gen_utime мастерчейна), кэш 60с.
+
+        Аукционы сверяют end_time с временем валидатора, а не с локальными
+        часами: VPS может расходиться с сетью на минуты, а граница закрытия
+        ловится именно в эти минуты. При сбое — запас на локальные часы
+        (не удалять нельзя: резерв применяется только при сетевой ошибке).
+        """
+        now = time.time()
+        if self._chain_now_utime and (time.monotonic() - self._chain_now_at) < 60:
+            return self._chain_now_utime
+        try:
+            async with httpx.AsyncClient(timeout=8.0, headers=self._tonapi_headers()) as client:
+                resp = await client.get(f"{self.settings.TONAPI_BASE_URL}/blockchain/masterchain-head")
+            if resp.status_code == 200:
+                utime = float((resp.json().get("gen_utime") or 0))
+                if utime > 0:
+                    self._chain_now_utime = utime
+                    self._chain_now_at = time.monotonic()
+                    return utime
+        except (httpx.HTTPError, ValueError, TypeError):
+            pass
+        return now
+
+    @staticmethod
+    def _stack_num(entry: Any) -> int | None:
+        """Число из элемента TVM-стека TonAPI: {"num": "0x.."} / int / bool."""
+        if not isinstance(entry, dict):
+            return None
+        raw = entry.get("num")
+        if isinstance(raw, bool):
+            return int(raw)
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip()
+            try:
+                return int(text, 16) if text.lstrip("-").lower().startswith("0x") else int(text)
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _parse_sale_data_state(payload: Any, now: float) -> dict[str, Any] | None:
+        """Разбирает ответ get_sale_data; None = контракт не опознан/ответ невалиден.
+
+        Get-метод sale-контракта Getgems-аукциона (nft-auction v3r3/legacy)
+        возвращает 20 значений; ставки контракт отклоняет при end?=true,
+        is_canceled?=true или now >= end_time (проверено по исходникам
+        nft-contracts). У v4 запрос падает (exit_code != 0) — это НЕ
+        «закрыт», а «не знаем»: карточка остаётся.
+
+        Ответ проверяется целиком: success, exit_code, маркер 0x415543
+        ("AUC"); приоритет — объект ``decoded`` (TonAPI раскладывает поля
+        по именам), запасной путь — сырой стек.
+        """
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            return None
+        try:
+            exit_code = int(payload.get("exit_code") or 0)
+        except (TypeError, ValueError):
+            return None
+        if exit_code != 0:
+            return None
+        decoded = payload.get("decoded")
+        end_flag = end_time = last_bid = min_bid = is_canceled = None
+        if isinstance(decoded, dict):
+            if MarketAPI._stack_num({"num": decoded.get("magic")}) != 0x415543:
+                return None
+            end_flag = MarketAPI._stack_num({"num": decoded.get("end")})
+            end_time = MarketAPI._stack_num({"num": decoded.get("end_time")})
+            last_bid = MarketAPI._stack_num({"num": decoded.get("last_bid")})
+            min_bid = MarketAPI._stack_num({"num": decoded.get("min_bid")})
+            is_canceled = MarketAPI._stack_num({"num": decoded.get("is_canceled")})
+        else:
+            stack = payload.get("stack")
+            if not isinstance(stack, list) or len(stack) < 20:
+                return None
+            if MarketAPI._stack_num(stack[0]) != 0x415543:
+                return None
+            end_flag = MarketAPI._stack_num(stack[1])
+            end_time = MarketAPI._stack_num(stack[2])
+            last_bid = MarketAPI._stack_num(stack[6])
+            min_bid = MarketAPI._stack_num(stack[16])
+            is_canceled = MarketAPI._stack_num(stack[19])
+        if end_flag is None or is_canceled is None:
+            return None  # клетки/нежданный формат — не решаем
+        end_time = int(end_time or 0)
+        last_bid_ton = round(int(last_bid or 0) / 1e9, 2) if (last_bid and last_bid > 0) else None
+        min_bid_ton = round(int(min_bid or 0) / 1e9, 2) if (min_bid and min_bid > 0) else None
+        accepting = not (bool(end_flag) or bool(is_canceled) or (end_time > 0 and now >= end_time))
+        return {
+            "accepting_bids": accepting,
+            "last_bid_ton": last_bid_ton,
+            "min_bid_ton": min_bid_ton,
+            "end_time": end_time if end_time > 0 else None,
+        }
+
+    async def getgems_auction_state(self, sale_address: str) -> dict[str, Any] | None:
+        """Состояние Getgems-аукциона из sale-контракта: принимает ли ставки.
+
+        ``accepting_bids: False`` — контракт подтвердил, что торги закрыты
+        (end?/is_canceled? или время вышло): карточку можно удалять.
+        ``True`` — торги идут; ``last_bid_ton`` — последняя ставка прямо с
+        контракта (свежее sale.price из ответа NFT). None — сеть/лимиты/
+        неопознанный формат: вслепую ничего не удаляем.
+        """
+        if not sale_address:
+            return None
+        if not await self._tonapi_wait():
+            return None
+        url = (
+            f"{self.settings.TONAPI_BASE_URL}/blockchain/accounts/"
+            f"{sale_address}/methods/get_sale_data"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=self._tonapi_headers()) as client:
+                resp = await client.get(url)
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            payload = resp.json()
+        except ValueError:
+            return None
+        return self._parse_sale_data_state(payload, await self._chain_now())
+
+    # ------------------------------------------------------------------
     # Аукционы Fragment (официальная площадка Telegram, без ключей)
     # ------------------------------------------------------------------
     def _fragment_slugs(self) -> list[str]:
-        """Слаги пресетов для ротации аукционного скрейпа."""
+        """Слаги для ротации аукционного скрейпа: ВСЕ коллекции каталога.
+
+        Раньше брали только 8 пресетов GIFT_PRESETS — аукционы остальных
+        ~110 подарков не сканировались вообще («даже аукционов нету»).
+        У каждой коллекции датасета есть fragment_slug (short_name).
+        """
+        seen: set[str] = set()
         slugs: list[str] = []
-        for name, preset in GIFT_PRESETS.items():
-            slug = preset.get("fragment_slug")
-            if slug:
+        for info in (self._catalog or {}).values():
+            slug = info.get("fragment_slug")
+            if slug and str(slug) not in seen:
+                seen.add(str(slug))
                 slugs.append(str(slug))
+        if not slugs:  # каталог ещё не загружен — фолбэк на 8 пресетов
+            for preset in GIFT_PRESETS.values():
+                slug = preset.get("fragment_slug")
+                if slug and str(slug) not in seen:
+                    seen.add(str(slug))
+                    slugs.append(str(slug))
         return slugs
 
     async def _fetch_fragment_auctions(self) -> list[Lot]:
@@ -1331,20 +2372,27 @@ class MarketAPI:
         if not slugs:
             return []
 
-        per_pass = max(1, int(self.settings.FRAGMENT_SCAN_PER_PASS))
+        per_pass = max(1, min(int(self.settings.FRAGMENT_SCAN_PER_PASS), len(slugs)))
         start = self._fragment_cursor % len(slugs)
         taken = slugs[start : start + per_pass]
         if len(taken) < per_pass:  # заворот без дублей
             taken += slugs[: per_pass - len(taken)]
         self._fragment_cursor = (start + len(taken)) % len(slugs)
 
+        # slug -> имя подарка: из ВСЕГО каталога (не только 8 пресетов),
+        # иначе лоты остальных коллекций отбрасывались как «неизвестные».
         slug_to_gift: dict[str, str] = {}
+        for name, info in (self._catalog or {}).items():
+            slug = info.get("fragment_slug")
+            if slug:
+                slug_to_gift[str(slug)] = name
         for name, preset in GIFT_PRESETS.items():
             slug = preset.get("fragment_slug")
-            if slug:
+            if slug and str(slug) not in slug_to_gift:
                 slug_to_gift[str(slug)] = name
 
         lots: list[Lot] = []
+        seen_urls: set[str] = set()
         fetched = 0
         for slug in taken:
             gift_name = slug_to_gift.get(slug)
@@ -1364,7 +2412,11 @@ class MarketAPI:
             if resp.status_code != 200:
                 continue
             fetched += 1
-            lots.extend(self._parse_fragment_auction_page(resp.text, gift_name, slug))
+            for lot in self._parse_fragment_auction_page(resp.text, gift_name, slug):
+                if lot.marketplace_url in seen_urls:  # дубль лота с двух страниц
+                    continue
+                seen_urls.add(lot.marketplace_url)
+                lots.append(lot)
 
         self._fragment_cache = lots
         self._fragment_cached_at = now
@@ -1406,6 +2458,10 @@ class MarketAPI:
                 continue
             if auction_end_ts <= time.time():
                 continue  # таймер истек, страница еще не переелистнулась
+            # Standby-аукционы (таймер «через год+» — Lunar Snake #200200)
+            # здесь НЕ режем: решение зависит от флора коллекции и живёт
+            # в движке (is_long_auction_junk: остаток >14 дней пускаем
+            # только при флоре >70 TON — правило владельца 13.12).
             try:
                 price_ton = float(price_match.group(1).replace(",", "").replace(" ", ""))
             except ValueError:
@@ -1428,6 +2484,258 @@ class MarketAPI:
                 )
             )
         return lots
+
+    async def _fetch_fragment_sales(self) -> list[Lot]:
+        """Фикс-цены Fragment (filter=sale): ротация по N слагам за проход.
+
+        Механизм как у аукционов (тот же скрейп сетки), но статус
+        tm-status-avail + БЕЗ таймера = обычная продажа по фиксированной
+        цене. В сетке filter=sale сидят и «прошлые продажи» с другим
+        статусом — их отсеивает статусный фильтр.
+        """
+        now = time.monotonic()
+        if (
+            self._fragment_sales_cache is not None
+            and (now - self._fragment_sales_cached_at) < self.settings.FRAGMENT_SALES_TTL_SEC
+        ):
+            return self._fragment_sales_cache
+        self._fragment_sales_cached_at = now
+
+        if not self._catalog:
+            await self.get_floors()
+
+        slugs = self._fragment_slugs()
+        if not slugs:
+            return []
+
+        per_pass = max(1, min(int(self.settings.FRAGMENT_SALES_SCAN_PER_PASS), len(slugs)))
+        start = self._fragment_sales_cursor % len(slugs)
+        taken = slugs[start : start + per_pass]
+        if len(taken) < per_pass:  # заворот без дублей
+            taken += slugs[: per_pass - len(taken)]
+        self._fragment_sales_cursor = (start + len(taken)) % len(slugs)
+
+        slug_to_gift: dict[str, str] = {}
+        for name, info in (self._catalog or {}).items():
+            slug = info.get("fragment_slug")
+            if slug:
+                slug_to_gift[str(slug)] = name
+        for name, preset in GIFT_PRESETS.items():
+            slug = preset.get("fragment_slug")
+            if slug and str(slug) not in slug_to_gift:
+                slug_to_gift[str(slug)] = name
+
+        lots: list[Lot] = []
+        seen_urls: set[str] = set()
+        fetched = 0
+        for slug in taken:
+            gift_name = slug_to_gift.get(slug)
+            if not gift_name:
+                continue
+            if fetched:  # троттлинг между страницами
+                await asyncio.sleep(1.0)
+            try:
+                async with httpx.AsyncClient(
+                    timeout=15.0, headers={"User-Agent": FRAGMENT_BROWSER_UA}
+                ) as client:
+                    resp = await client.get(FRAGMENT_SALES_URL.format(slug=slug))
+            except httpx.HTTPError:
+                continue
+            if resp.status_code != 200:
+                continue
+            fetched += 1
+            for lot in self._parse_fragment_sales_page(resp.text, gift_name, slug):
+                if lot.marketplace_url in seen_urls:
+                    continue
+                seen_urls.add(lot.marketplace_url)
+                lots.append(lot)
+
+        self._fragment_sales_cache = lots
+        if lots:
+            logger.info(
+                "Fragment fix-price: %d sale lot(s) from %d page(s) this pass",
+                len(lots),
+                fetched,
+            )
+        return lots
+
+    def _parse_fragment_sales_page(
+        self, html: str, gift_name: str, slug: str
+    ) -> list[Lot]:
+        """Сетка filter=sale -> лоты фикс-цены (tm-status-avail, без таймера).
+
+        Продающийся лот: <a href="/gift/{slug}-{num}" class="tm-grid-item">
+        со статусом tm-status-avail и ценой в icon-ton, БЕЗ tm-timer-wrap
+        (таймер = аукцион). Модель/фон/символ из сетки недоступны — эталон
+        флор коллекции.
+        """
+        lots: list[Lot] = []
+        item_re = re.compile(
+            r'<a href="/gift/' + re.escape(slug) + r"-(\d+)[^\"]*\" class=\"tm-grid-item\">(.*?)</a>",
+            re.S,
+        )
+        for match in item_re.finditer(html):
+            num_str, body = match.group(1), match.group(2)
+            if "tm-timer-wrap" in body:
+                continue  # аукцион — его парсит filter=auction
+            if "tm-status-avail" not in body:
+                continue  # продан/снят (tm-status-unavail и пр.)
+            price_match = re.search(r'icon-ton">\s*([\d,\s]+?)\s*<', body)
+            if not price_match:
+                continue
+            try:
+                price_ton = float(price_match.group(1).replace(",", "").replace(" ", ""))
+            except ValueError:
+                continue
+            if price_ton <= 0:
+                continue
+            num = int(num_str)
+            lots.append(
+                Lot(
+                    gift_name=gift_name,
+                    lot_number=f"#{num}",
+                    price=round(price_ton, 2),
+                    marketplace_url=f"https://fragment.com/gift/{slug}-{num}",
+                    item_address=None,
+                    image_url=fragment_model_image(gift_name, num, slug),
+                    model_number=num,
+                    source="fragment",
+                    is_auction=False,
+                )
+            )
+        return lots
+
+    # ------------------------------------------------------------------
+    # Индивидуальная страница лота Fragment: принимает ли лот ставки
+    # ------------------------------------------------------------------
+    _FRAGMENT_ITEM_RE = re.compile(r"^https://fragment\.com/gift/([a-z0-9]+)-(\d+)$")
+
+    @staticmethod
+    def _parse_fragment_item_state(html: str) -> str | None:
+        """Резолвит статус страницы лота; None = статус неоднозначен.
+
+        Явные признаки (проверены на живых страницах):
+          * "auction" — статус Available + панель Minimum Bid + кнопка
+            Place bid (js-place-bid-btn): торги открыты;
+          * "sold" — статус Sold: выигран/куплен;
+          * "forsale" — статус For sale: аукцион завершён, лот выставлен
+            за фикс-цену (ставки больше не принимаются).
+        Плохо опираться на что-то меньшее: класс tm-status-avail у For sale
+        и Available один и тот же (отличия только в тексте), а скрытая
+        форма js-place-bid-form есть даже на проданных страницах.
+        """
+        match = re.search(r"tm-section-header-status[^>]*>\s*([^<]+?)\s*<", html)
+        if not match:
+            return None
+        status = match.group(1).strip()
+        if status == "Sold":
+            return "sold"
+        # «On auction» — текущий статус активного аукциона (2026-11-25);
+        # «Available» — старый вариант разметки. Оба требуют панель ставки:
+        # без неё статус недоказан и карточку не трогаем.
+        if status in ("Available", "On auction"):
+            if "Minimum Bid" in html and "js-place-bid-btn" in html:
+                return "auction"
+            return None
+        if status == "For sale":
+            return "forsale"
+        return None
+
+    async def fetch_fragment_item_state(self, item_url: str) -> str | None:
+        """Статус аукциона по индивидуальной странице Fragment-подарка.
+
+        Сетка коллекций ротируется (отсутствие лота в одном проходе — не
+        доказательство закрытия), поэтому перепроверка идёт по странице
+        самого лота. Возвращает "auction" | "sold" | "forsale" — только
+        подтверждённые статусы; None при сбое сети, капче, редиректе или
+        неоднозначной разметке (наугад не удаляем).
+        """
+        m = self._FRAGMENT_ITEM_RE.match(str(item_url or "").rstrip("/"))
+        if not m:
+            return None
+        try:
+            async with httpx.AsyncClient(
+                timeout=15.0, headers={"User-Agent": FRAGMENT_BROWSER_UA}
+            ) as client:
+                resp = await client.get(f"https://fragment.com/gift/{m.group(1)}-{m.group(2)}")
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        return self._parse_fragment_item_state(resp.text)
+
+    @staticmethod
+    def _parse_fragment_page_bid(html: str) -> float | None:
+        """Высшая ставка аукциона со страницы лота (таблица Highest Bid).
+
+        Карточка аукциона устаревает: ставку перебивают, а лента показывает
+        цену на момент находки (Astral Shard #4430 висел «2.0 TON», живая
+        ставка — 59). Берём ПЕРВОЕ значение после заголовка Highest Bid:
+        порядок в таблице — Highest Bid / Bid Step / Minimum Bid.
+        """
+        header = html.find("Highest Bid")
+        if header < 0:
+            return None
+        window = html[header:header + 4000]
+        match = re.search(r'tm-value icon-before icon-ton">\s*([\d.,\s]+?)\s*<', window)
+        if not match:
+            return None
+        raw = match.group(1).replace(",", "").replace(" ", "")
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    async def fetch_fragment_item_bid(self, item_url: str) -> float | None:
+        """Живая высшая ставка Fragment-аукциона (None = не узнали)."""
+        m = self._FRAGMENT_ITEM_RE.match(str(item_url or "").rstrip("/"))
+        if not m:
+            return None
+        try:
+            async with httpx.AsyncClient(
+                timeout=15.0, headers={"User-Agent": FRAGMENT_BROWSER_UA}
+            ) as client:
+                resp = await client.get(f"https://fragment.com/gift/{m.group(1)}-{m.group(2)}")
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        return self._parse_fragment_page_bid(resp.text)
+
+    def _parse_fragment_page_price(self, html: str) -> float | None:
+        """Фикс-цена Fragment-лота (кнопка Buy for <X> TON).
+
+        Чистый фикс-лот отвечает статусом «For sale» и кнопкой
+        «Buy for <span class="tm-amount">8</span>». None = цена не найдена
+        (аукцион без buyout, sold, неопознанная разметка).
+        """
+        match = re.search(
+            r"Buy for\s*<span class=\"icon-before icon-ton tm-amount\">([\d.,\s]+?)</span>",
+            html,
+        )
+        if not match:
+            return None
+        raw = match.group(1).replace(",", "").replace(" ", "")
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    async def fetch_fragment_item_price(self, item_url: str) -> float | None:
+        """Живая фикс-цена Fragment-лота (None = не узнали)."""
+        m = self._FRAGMENT_ITEM_RE.match(str(item_url or "").rstrip("/"))
+        if not m:
+            return None
+        try:
+            async with httpx.AsyncClient(
+                timeout=15.0, headers={"User-Agent": FRAGMENT_BROWSER_UA}
+            ) as client:
+                resp = await client.get(f"https://fragment.com/gift/{m.group(1)}-{m.group(2)}")
+        except httpx.HTTPError:
+            return None
+        if resp.status_code != 200:
+            return None
+        return self._parse_fragment_page_price(resp.text)
 
     def _parse_tonapi_items(
         self, items: list[dict[str, Any]], gift_name: str, preset: dict[str, Any]
@@ -1501,24 +2809,11 @@ class MarketAPI:
                 ghost_skipped,
             )
         if lots:
-            # Флор Getgems из датасета — эталон; здесь его можно ТОЛЬКО
-            # понижать до реально увиденной цены продажи. Записывать минимум
-            # среза пагинации (первые 100-200 айтемов в порядке минта) как
-            # «флор» нельзя: срез пропускает дешевые лоты глубже по списку,
-            # и флор задирается (было: Ice Cream «18.80» при реальном 3.90) —
-            # честные лоты против такой дуты выглядели «-57%» и пушались.
-            valid_prices = [lot.price for lot in lots if lot.price > 0]
-            if valid_prices:
-                min_sale = round(min(valid_prices), 2)
-                for store in (self._catalog, self._floors_cache):
-                    info = store.get(gift_name) if store else None
-                    if not info:
-                        continue
-                    mf = dict(info.get("market_floors") or {})
-                    current = mf.get("getgems")
-                    if current is None or min_sale < float(current):
-                        mf["getgems"] = min_sale
-                        info["market_floors"] = mf
+            # Флор Getgems больше НЕ понижается до минимального увиденного
+            # лота: эталон теперь живой (public-api basic-info) + снапшот.
+            # Старое «понижение» мгновенно закрывало окно сделки — увидели
+            # андеркат, записали его во флор, следующий проход уже «не
+            # сделка». Именно поэтому лента была пустой (11.12).
             # Аски по моделям: лот за 7500 TON, висящий непроданным, —
             # рыночная правда об этой модели, а не «сделка -70%».
             asks: dict[str, float] = {}
@@ -1806,6 +3101,39 @@ class MarketAPI:
         return f"models/{dataset_name.lower().replace(' ', '_')}/prices.json"
 
     async def get_trait_prices(self, gift_name: str) -> TraitPrices | None:
+        """Для калькулятора учитываем все выставленные лоты, включая самый дешёвый.
+
+        Расчёт скидки model_floor_reference исключает сам лот из лестницы
+        Portals и обязательно проверяет модель по Getgems.
+        """
+        entry = self._catalog.get(gift_name)
+        if not entry or self._models_path(gift_name) is None:
+            return await self._dataset_trait_prices(gift_name)
+        slug = self._portal_slug(gift_name)
+        stamp, portals = self._portals_model_quotes.get(slug, (0.0, {}))
+        if not stamp or time.monotonic() - stamp >= self.settings.PORTALS_FLOORS_TTL_SEC:
+            data = await self._portals_get("/collections/filters", {"short_names": slug})
+            info = ((data or {}).get("collections") or {}).get(slug)
+            portals = self._store_portals_quotes(slug, info) if isinstance(info, dict) else {}
+
+        address = entry.get("address") or (self._collection_index.get(gift_name) or {}).get("address")
+        getgems = await self._getgems_api.model_prices(gift_name, address=address)
+        models = dict(portals)
+        labels = {name.casefold(): name for name in portals}
+        for name, price in getgems.items():
+            label = labels.get(name.casefold(), name)
+            models[label] = min(models.get(label, price), price)
+
+        traits = await self._dataset_trait_prices(gift_name) if entry.get("models_path") else None
+        result = TraitPrices(
+            models={name: round(price, 2) for name, price in models.items() if round(price, 2) > 0},
+            backdrops=traits.backdrops if traits else {},
+            symbols=traits.symbols if traits else {},
+            fetched_at=time.monotonic(),
+        )
+        return None if result.is_empty else result
+
+    async def _dataset_trait_prices(self, gift_name: str) -> TraitPrices | None:
         """Флоры по моделям/фонам/символам коллекции (кэш ``TRAIT_PRICES_TTL_SEC``).
 
         Возвращает ``None``, если датасет недоступен: вызывающий код тогда
@@ -1889,9 +3217,34 @@ class MarketAPI:
         info = floors.get(lot.gift_name) or {}
         market_floors = info.get("market_floors") or {}
         source_floor = market_floors.get(lot.source)
-        base = float(source_floor or info.get("floor") or 0.0)
-        if base <= 0:
+        live_floor = float(source_floor or info.get("floor") or 0.0)
+        if live_floor <= 0:
             return 0.0, "unknown"
+
+        # Эталон фиксируется снапшотом на REFERENCE_FLOOR_TTL_SEC. Живой
+        # флор обновляется каждые минуты и мгновенно «съедает» любой
+        # андеркат: самый дешёвый лот ВСЕГДА стоит ровно на флоре, поэтому
+        # при живом эталоне лента структурно пустая (11.12: 248 лотов,
+        # min ratio ровно 1.0). Лаг ловит новые лоты ниже флора на момент
+        # последнего снапшота — это и есть сделка снайпера.
+        # Fragment-аукционы — исключение: ставка на Fragment не двигает
+        # флоры Getgems/Portals, сравниваем с ЖИВЫМ общим флором.
+        if lot.source == "fragment":
+            base = live_floor
+        else:
+            key = (lot.gift_name, str(lot.source or ""))
+            now = time.monotonic()
+            ttl = float(self.settings.REFERENCE_FLOOR_TTL_SEC)
+            snap = self._ref_snapshots.get(key)
+            if snap is None or (now - snap[1]) >= ttl:
+                snap = (live_floor, now)
+                self._ref_snapshots[key] = snap
+                # Страховка от роста карты (gift x source + переименования).
+                if len(self._ref_snapshots) > 4000:
+                    self._ref_snapshots = {
+                        k: v for k, v in self._ref_snapshots.items() if now - v[1] < ttl * 6
+                    }
+            base = snap[0]
 
         reference, basis = base, "collection"
 
@@ -1901,7 +3254,7 @@ class MarketAPI:
             # краулером аска: «флор» датасета бывает зависшей хотелкой
             # (Yellow Hug «25498» при висящем непроданным лоте за 7500).
             model_floor = self._observed_model_floor(lot.gift_name, lot.model)
-            prices = await self.get_trait_prices(lot.gift_name)
+            prices = await self._dataset_trait_prices(lot.gift_name)
             if prices is not None:
                 dataset_floor = prices.models.get(lot.model)
                 if dataset_floor is not None:
@@ -1928,6 +3281,15 @@ class MarketAPI:
                             model_floor,
                             model_floor / base,
                         )
+
+        # Флор модели по площадкам от сканера Portals: лот встал ниже
+        # минимума из Getgems, Portals (без него самого), Fragment и продаж.
+        ladder_ref = float(lot.model_ref_price or 0.0)
+        # Для Portals старый снимок коллекции или датасет редкой модели
+        # не должны поднимать подтверждённый флор лестницы.
+        if lot.model and ladder_ref > 0 and (lot.source == "portals" or ladder_ref > reference):
+            reference = round(ladder_ref, 2)
+            basis = f"model_floor:{lot.model}"
 
         # Эталон может быть еще выше: топ-бида автобая MRKT — покупатель уже
         # стоит с деньгами и готов забрать подарок этой коллекции. Лот дешевле

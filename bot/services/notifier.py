@@ -100,6 +100,48 @@ def _floor_line(signal: Signal) -> str:
     basis = signal.floor_basis or ""
     if basis == "mrkt_bid":
         return f"🛒 MRKT автобай: <b>{signal.floor_price:g} TON</b>"
+    if basis.startswith("model_floor:"):
+        # Снайпер-лот: цена сравнена с флором модели по площадкам и продажам.
+        # Называем якори, которыми задан эталон, — «флор» из одного лота
+        # читатель принял бы за цену соседа-хотелки.
+        model = basis.split(":", 1)[1]
+        sources = getattr(signal, "floor_sources", None) or {}
+        anchors = []
+        if sources.get("portals"):
+            anchors.append(f"Portals {float(sources['portals']):g}")
+        if sources.get("getgems"):
+            anchors.append(f"Getgems {float(sources['getgems']):g}")
+        if sources.get("fragment"):
+            anchors.append(f"Fragment {float(sources['fragment']):g}")
+        if sources.get("sale"):
+            anchors.append(f"ср. продажа {float(sources['sale']):g}")
+        recent_sales = []
+        for sale in (sources.get("recent_sales") or [])[:3]:
+            if not isinstance(sale, dict):
+                continue
+            try:
+                price = float(sale.get("price") or 0)
+            except (TypeError, ValueError):
+                continue
+            date = str(sale.get("date") or "")
+            date_label = f"{date[8:10]}.{date[5:7]}" if len(date) >= 10 else ""
+            if price > 0:
+                recent_sales.append(f"{price:g}" + (f" ({date_label})" if date_label else ""))
+        if anchors:
+            how = "по продажам" if sources.get("by") == "sale" else "по площадкам"
+            line = f"📉 Флор модели {model} · {how}: <b>{signal.floor_price:g} TON</b>"
+            lines = [line, " · ".join(anchors)]
+            if recent_sales:
+                lines.append("Последние продажи Fragment, TON: " + " · ".join(recent_sales))
+            return "\n".join(lines)
+        try:
+            others = int(getattr(signal, "model_others", None) or 0)
+        except (TypeError, ValueError):
+            others = 0
+        note = f" · других лотов: {others}" if others else ""
+        return (
+            f"📉 Флор модели {model}{note}: <b>{signal.floor_price:g} TON</b>"
+        )
     if basis.startswith("model:"):
         return f"📉 Флор модели {basis.split(':', 1)[1]}: <b>{signal.floor_price:g} TON</b>"
     return f"📉 Флор коллекции: <b>{signal.floor_price:g} TON</b>"

@@ -1,12 +1,13 @@
 """Интеграционные тесты движка снайпера: scan_once, дедупликация, матчинг алертов."""
 from __future__ import annotations
 
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
 from bot.database import get_or_create_user
-from bot.models import Alert, SnipeSignal
+from bot.models import Alert, PushLog, SnipeSignal
 from bot.services.market_api import Lot, MarketAPI
 from bot.services.notifier import Notifier
 from bot.services.sniper_engine import SniperEngine, evaluate_lot
@@ -107,11 +108,13 @@ class TestScanOnce:
         async with db.session() as session:
             assert list((await session.execute(select(SnipeSignal))).scalars()) == []
 
-    async def test_hot_signal_pushed_to_all_users(self, db, settings):
+    async def test_hot_signal_pushed_to_all_users(self, db, settings, monkeypatch):
         from tests.test_monetization import FakeBot
 
         market = RecordingMarket([hot_lot()], preset_floors())
         engine, notifier = await make_engine(db, settings, market)
+        # Тест не зависит от реального времени суток: тихие часы выключаем.
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
         fake_bot = FakeBot()
         notifier.bind(fake_bot)  # type: ignore[arg-type]
 
@@ -126,11 +129,13 @@ class TestScanOnce:
         ]
         assert len(delivered) == 2
 
-    async def test_personal_alert_match_notifies_owner(self, db, settings):
+    async def test_personal_alert_match_notifies_owner(self, db, settings, monkeypatch):
         from tests.test_monetization import FakeBot
 
         market = RecordingMarket([hot_lot()], preset_floors())
         engine, notifier = await make_engine(db, settings, market)
+        # Тест не зависит от реального времени суток: тихие часы выключаем.
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
         fake_bot = FakeBot()
         notifier.bind(fake_bot)  # type: ignore[arg-type]
 
@@ -204,7 +209,12 @@ class TestEngineLoop:
         market = RecordingMarket([], preset_floors())
         engine, _ = await make_engine(db, settings, market)
         task = asyncio.create_task(engine.run())
-        await asyncio.sleep(0.05)
+        # Ждём первый проход явно: фиксированные 50мс под нагрузкой полного
+        # прогона не гарантируют, что цикл успел дойти до get_floors.
+        for _ in range(200):
+            if market.calls >= 1:
+                break
+            await asyncio.sleep(0.01)
         task.cancel()
         try:
             await task
@@ -216,3 +226,284 @@ class TestEngineLoop:
 class TestEvaluateReExport:
     def test_evaluate_lot_importable_from_engine(self):
         assert evaluate_lot is not None
+
+
+# ---------------------------------------------------------------------------
+# Аукционы: пуш только после подтверждения, что торги идут (03.12.2026 —
+# «в чате аукцион есть, в ленте нет»: B-Day Candle пушнулся и через 3 мин
+# перепроверка его удалила)
+# ---------------------------------------------------------------------------
+
+class AuctionMarket(RecordingMarket):
+    """Рынок-двойник с проверкой аукционов Fragment и Getgems."""
+
+    def __init__(
+        self, lots, floors, *, frag_state=None, frag_bid=None,
+        tonapi_item=None, auction_state=None,
+    ):
+        super().__init__(lots, floors)
+        self.frag_state = frag_state
+        self.frag_bid = frag_bid
+        self.tonapi_item = tonapi_item
+        self.auction_state = auction_state
+
+    async def fetch_fragment_item_state(self, url):
+        return self.frag_state
+
+    async def fetch_fragment_item_bid(self, url):
+        return self.frag_bid
+
+    async def fetch_tonapi_item(self, addr):
+        return self.tonapi_item
+
+    async def getgems_auction_state(self, sale_addr):
+        return self.auction_state
+
+
+def auction_lot(*, source="fragment", price=10.0, item_address=None) -> Lot:
+    if source == "fragment":
+        url = "https://fragment.com/gift/heroichelmet-7"
+    else:
+        url = "https://getgems.io/nft/EQauction7"
+    return Lot(
+        gift_name="Heroic Helmet", lot_number="#7", price=price,
+        marketplace_url=url, item_address=item_address, source=source,
+        is_auction=True, auction_end_ts=time.time() + 3600,
+    )
+
+
+async def _run_scan(db, settings, market, monkeypatch):
+    engine, notifier = await make_engine(db, settings, market)
+    # Тест не зависит от реального времени суток: тихие часы выключаем.
+    monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+    pushed = []
+
+    async def fake_push(signal, users):
+        pushed.append(signal)
+
+    monkeypatch.setattr(notifier, "push_signal", fake_push)
+    result = await engine.scan_once()
+    async with db.session() as session:
+        rows = list((await session.execute(select(SnipeSignal))).scalars())
+    return result, rows, pushed
+
+
+async def test_closed_auction_not_stored_and_not_pushed(db, settings, monkeypatch):
+    """Аукцион уже закрыт (forsale) — в ленту и в чат не попадает вообще."""
+    market = AuctionMarket(
+        [auction_lot()], preset_floors(), frag_state="forsale",
+    )
+    result, rows, pushed = await _run_scan(db, settings, market, monkeypatch)
+    assert result == []
+    assert rows == []
+    assert pushed == []
+
+
+async def test_live_auction_repriced_but_not_pushed(db, settings, monkeypatch):
+    """Торги идут, ставка выросла 10 -> 11: карточка по живой цене, в чат ничего не уходит.
+
+    Правило владельца (20.12): почти любой аукцион стартует ниже флора подарка,
+    поэтому аукционы в чат не пушат — они остаются карточками в ленте Mini App.
+    """
+    market = AuctionMarket(
+        [auction_lot()], preset_floors(), frag_state="auction", frag_bid=11.0,
+    )
+    result, rows, pushed = await _run_scan(db, settings, market, monkeypatch)
+    assert len(rows) == 1
+    assert rows[0].deal_price == 11.0
+    assert rows[0].discount_pct == 33.3  # (16.5 - 11) / 16.5
+    assert pushed == []
+    assert result and result[0].deal_price == 11.0
+
+
+async def test_auction_pushes_only_when_enabled(db, settings, monkeypatch):
+    """PUSH_AUCTIONS_ENABLED=True возвращает прежние пуши подтверждённых аукционов."""
+    settings.PUSH_AUCTIONS_ENABLED = True
+    market = AuctionMarket(
+        [auction_lot()], preset_floors(), frag_state="auction", frag_bid=11.0,
+    )
+    result, rows, pushed = await _run_scan(db, settings, market, monkeypatch)
+    assert rows[0].deal_price == 11.0
+    assert len(pushed) == 1
+
+
+async def test_auction_does_not_trigger_personal_alert(db, settings, monkeypatch):
+    """Персональный алерт на аукцион в чат тоже не уходит — только карточка."""
+    from tests.test_monetization import FakeBot
+
+    market = AuctionMarket(
+        [auction_lot()], preset_floors(), frag_state="auction", frag_bid=11.0,
+    )
+    engine, notifier = await make_engine(db, settings, market)
+    monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+    fake_bot = FakeBot()
+    notifier.bind(fake_bot)  # type: ignore[arg-type]
+
+    async with db.session() as session:
+        owner = await get_or_create_user(session, {"id": 7001})
+        session.add(Alert(user_id=owner.id, gift_name="Heroic Helmet",
+                          max_price=12.0, min_discount=20.0))
+
+    await engine.scan_once()
+    await notifier.wait_pending()
+    assert fake_bot.sent == [] and fake_bot.photos == []
+    async with db.session() as session:
+        assert len(list((await session.execute(select(SnipeSignal))).scalars())) == 1
+
+
+async def test_auction_bid_above_floor_not_stored(db, settings, monkeypatch):
+    """Ставка перебила эталон — это не сделка: ни карточки, ни пуша."""
+    market = AuctionMarket(
+        [auction_lot()], preset_floors(), frag_state="auction", frag_bid=17.0,
+    )
+    result, rows, pushed = await _run_scan(db, settings, market, monkeypatch)
+    assert result == []
+    assert rows == []
+    assert pushed == []
+
+
+async def test_auction_unknown_state_stored_without_push(db, settings, monkeypatch):
+    """Проверить не смогли (сеть/разметка): карточка в ленте, но БЕЗ пуша."""
+    market = AuctionMarket(
+        [auction_lot()], preset_floors(), frag_state=None,
+    )
+    result, rows, pushed = await _run_scan(db, settings, market, monkeypatch)
+    assert len(rows) == 1  # карточку не теряем
+    assert pushed == []    # но алерт по неподтверждённому лоту не шлём
+
+
+async def test_closed_getgems_auction_not_stored(db, settings, monkeypatch):
+    """Getgems-аукцион: контракт не принимает ставки — в ленту не попадает."""
+    market = AuctionMarket(
+        [auction_lot(source="getgems", item_address="EQauction7")],
+        preset_floors(),
+        tonapi_item={"sale": {"address": "0:auc", "price": {"value": 10_000_000_000}}},
+        auction_state={"accepting_bids": False, "last_bid_ton": 10.0},
+    )
+    result, rows, pushed = await _run_scan(db, settings, market, monkeypatch)
+    assert result == []
+    assert rows == []
+    assert pushed == []
+
+
+class TestPushAntiSpam:
+    """Анти-спам пушей: 30-мин глобальный кулдаун в push_log (переживает
+    рестарты), VIP-исключение для маркет-сделок и стартовый преймер."""
+
+    def _floor_120(self) -> dict:
+        return {
+            "Plush Pepe": {"floor": 120.0, "change_24h": None, "liquidity": {"label": "HIGH", "value": "high"}},
+        }
+
+    def _vip_lot(self) -> Lot:
+        # 120 -> 55 = -54.2%, фикс-цена (не аукцион) — VIP-исключение.
+        return Lot(gift_name="Plush Pepe", lot_number="#77", price=55.0,
+                   marketplace_url="https://getgems.io/nft/0:vip")
+
+    async def test_vip_market_deal_breaks_cooldown(self, db, settings, monkeypatch):
+        """VIP (маркет, флор>100, ниже флора, -50%+) пушится несмотря на кулдаун."""
+        async with db.session() as session:
+            session.add(PushLog(gift_name="Ice Cream"))  # свежий пуш 1 мин назад
+        market = RecordingMarket([self._vip_lot()], self._floor_120())
+        engine, notifier = await make_engine(db, settings, market)
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+        pushed = []
+        async def fake_push(s, users):
+            pushed.append(s)
+        monkeypatch.setattr(notifier, "push_signal", fake_push)
+        await engine.scan_once()
+        assert len(pushed) == 1
+
+    async def test_hot_auction_does_not_break_cooldown(self, db, settings, monkeypatch):
+        """Аукцион НЕ является VIP даже с -50%: кулдаун держит."""
+        async with db.session() as session:
+            session.add(PushLog(gift_name="Ice Cream"))
+        lot = Lot(gift_name="Plush Pepe", lot_number="#9", price=55.0,
+                  marketplace_url="https://fragment.com/gift/plushpepe-9",
+                  source="fragment", is_auction=True,
+                  auction_end_ts=time.time() + 3600)
+        market = RecordingMarket([lot], self._floor_120())
+        engine, notifier = await make_engine(db, settings, market)
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+        pushed = []
+        async def fake_push(s, users):
+            pushed.append(s)
+        monkeypatch.setattr(notifier, "push_signal", fake_push)
+        await engine.scan_once()
+        assert pushed == []
+
+    async def test_cheap_market_deal_not_vip(self, db, settings, monkeypatch):
+        """Флор 50 TON (<100) не VIP: кулдаун держит даже при -60%."""
+        async with db.session() as session:
+            session.add(PushLog(gift_name="Ice Cream"))
+        floors = {"Plush Pepe": {"floor": 50.0, "change_24h": None, "liquidity": {"label": "HIGH", "value": "high"}}}
+        market = RecordingMarket([hot_lot()], floors)
+        engine, notifier = await make_engine(db, settings, market)
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+        pushed = []
+        async def fake_push(s, users):
+            pushed.append(s)
+        monkeypatch.setattr(notifier, "push_signal", fake_push)
+        await engine.scan_once()
+        assert pushed == []
+
+    async def test_second_hot_within_cooldown_silent(self, db, settings, monkeypatch):
+        """Обычный HOT при свежем пуше в push_log молчит (кулаун глобальный)."""
+        async with db.session() as session:
+            session.add(PushLog(gift_name="Ice Cream"))
+        market = RecordingMarket([hot_lot()], preset_floors())
+        engine, notifier = await make_engine(db, settings, market)
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+        pushed = []
+        async def fake_push(s, users):
+            pushed.append(s)
+        monkeypatch.setattr(notifier, "push_signal", fake_push)
+        await engine.scan_once()
+        assert pushed == []
+
+    async def test_cooldown_survives_engine_restart(self, db, settings, monkeypatch):
+        """Рестарт движка НЕ сбрасывает кулдаун: новый инстанс читает push_log."""
+        async with db.session() as session:
+            session.add(PushLog(gift_name="Ice Cream"))
+        market = RecordingMarket([hot_lot()], preset_floors())
+        engine, notifier = await make_engine(db, settings, market)  # новый инстанс
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+        pushed = []
+        async def fake_push(s, users):
+            pushed.append(s)
+        monkeypatch.setattr(notifier, "push_signal", fake_push)
+        await engine.scan_once()
+        assert pushed == []
+
+    async def test_quiet_hours_block_push(self, db, settings, monkeypatch):
+        """В тихие часы HOT-пуш не уходит вовсе."""
+        market = RecordingMarket([hot_lot()], preset_floors())
+        engine, notifier = await make_engine(db, settings, market)
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: True)
+        pushed = []
+        async def fake_push(s, users):
+            pushed.append(s)
+        monkeypatch.setattr(notifier, "push_signal", fake_push)
+        await engine.scan_once()
+        assert pushed == []
+
+    async def test_startup_primer_blocks_repush(self, db, settings, monkeypatch):
+        """После простоя лента с HOT-сделкой: старт НЕ перепушит её пачкой."""
+        async with db.session() as session:
+            session.add(SnipeSignal(
+                gift_name="Plush Pepe", lot_number="#1", floor_price=16.5,
+                deal_price=10.0, discount_pct=39.4, net_profit_ton=5.0,
+                marketplace_url="https://getgems.io/nft/0:old",
+                source="getgems", is_auction=False,
+                created_at=datetime.utcnow() - timedelta(minutes=2),
+            ))
+        market = RecordingMarket([hot_lot()], preset_floors())
+        engine, notifier = await make_engine(db, settings, market)
+        monkeypatch.setattr(engine, "_in_quiet_hours", lambda: False)
+        pushed = []
+        async def fake_push(s, users):
+            pushed.append(s)
+        monkeypatch.setattr(notifier, "push_signal", fake_push)
+        await engine._prime_push_log()  # старт бота
+        await engine.scan_once()
+        assert pushed == []  # кулдаун после прейма держит

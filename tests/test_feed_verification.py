@@ -3,6 +3,9 @@
 уехавшей ценой ПЕРЕСЧИТЫВАЮТ карточку под реальную цену маркета."""
 from __future__ import annotations
 
+import time
+from datetime import datetime, timedelta
+
 import pytest
 
 from bot.models import SnipeSignal
@@ -61,7 +64,13 @@ async def _insert_signal(
     gift: str = "Sharp Tongue",
     floor: float = 53.59,
     item_address: str | None = None,
+    created_days_ago: float | None = None,
+    is_auction: bool = False,
+    auction_end_ts: float | None = None,
 ) -> None:
+    kwargs: dict = {}
+    if created_days_ago is not None:
+        kwargs["created_at"] = datetime.utcnow() - timedelta(days=created_days_ago)
     async with db.session() as session:
         session.add(
             SnipeSignal(
@@ -76,6 +85,9 @@ async def _insert_signal(
                 model="Sweet Berry",
                 floor_basis=floor_basis,
                 item_address=item_address,
+                is_auction=is_auction,
+                auction_end_ts=auction_end_ts,
+                **kwargs,
             )
         )
 
@@ -358,7 +370,8 @@ async def test_verify_feed_keeps_live_getgems_deal(tmp_path, db, monkeypatch):
         db, "https://getgems.io/nft/EQc", 52.0,
         source="getgems", item_address="EQc",
     )
-    # без item_address проверить нечего — тоже остаётся
+    # у карточки без item_address адрес берётся из ссылки — тоже живая:
+    # TonAPI отвечает тем же fake_item, карточка остаётся
     await _insert_signal(
         db, "https://getgems.io/nft/EQd", 52.0,
         source="getgems", item_address=None,
@@ -370,6 +383,222 @@ async def test_verify_feed_keeps_live_getgems_deal(tmp_path, db, monkeypatch):
     async with db.session() as session:
         count = (await session.execute(select(func.count(SnipeSignal.id)))).scalar_one()
     assert count == 2
+
+
+# ---------------------------------------------------------------------------
+# Зомби-карточки: окно перепроверки = весь срок хранения (было 48 часов)
+# ---------------------------------------------------------------------------
+
+BDAY_ADDR = "EQA8hbIQvFP7ps8UsdfJ8NrGijX29lkPsmMH6LY2yr1gUcgo"
+BDAY_URL = f"https://getgems.io/nft/{BDAY_ADDR}"
+
+
+async def test_verify_feed_removes_zombie_auction_older_than_window(tmp_path, db, monkeypatch):
+    """B-Day Candle #247205 (прод 18.11.2026): Getgems-аукцион с end_time
+    2025-12-08, карточке 6 дней, item_address пустой. Должна удалиться:
+    окно перепроверки = retention, адрес берётся из marketplace_url,
+    контракт подтверждает «ставки не принимаются»."""
+    settings = _mk_settings(tmp_path)
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+
+    calls: list[str] = []
+
+    async def fake_item(addr: str):
+        calls.append(addr)
+        return {"sale": {"address": "0:17df9aec", "price": {"value": 3_000_000_000}}}
+
+    async def auction_dead(sale_addr: str):
+        return {
+            "accepting_bids": False,
+            "last_bid_ton": 3.0,
+            "min_bid_ton": 1.0,
+            "end_time": 1765220926,
+        }
+
+    monkeypatch.setattr(market, "fetch_tonapi_item", fake_item)
+    monkeypatch.setattr(market, "getgems_auction_state", auction_dead)
+    await _insert_signal(
+        db, BDAY_URL, 3.0,
+        source="getgems", floor_basis="collection", gift="B-Day Candle", floor=5.0,
+        item_address=None, created_days_ago=6.0, is_auction=True,
+    )
+
+    assert await engine.verify_feed() == 1
+    # Адрес достали из ссылки: у старых аукционов item_address пустой.
+    assert calls == [BDAY_ADDR]
+
+    from sqlalchemy import select
+
+    async with db.session() as session:
+        left = list((await session.execute(select(SnipeSignal))).scalars())
+    assert left == []
+
+
+async def test_verify_feed_removes_sold_getgems_deal_after_48h(db, tmp_path, monkeypatch):
+    """Проданный фикс-лот старше 48 часов тоже чистится: окно = retention."""
+    settings = _mk_settings(tmp_path)
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+
+    async def fake_item(addr: str):
+        return {}  # sale-объекта нет: продан/снят
+
+    monkeypatch.setattr(market, "fetch_tonapi_item", fake_item)
+    await _insert_signal(
+        db, "https://getgems.io/nft/EQsold", 52.0,
+        source="getgems", item_address="EQ sold", created_days_ago=5.0,
+    )
+    assert await engine.verify_feed() == 1
+
+    from sqlalchemy import select
+
+    async with db.session() as session:
+        left = list((await session.execute(select(SnipeSignal))).scalars())
+    assert left == []
+
+
+async def test_verify_feed_rotation_batch_covers_all(tmp_path, db, monkeypatch):
+    """cap=2 при трёх сигналах: первый проход берёт двух старейших,
+    второй — оставшийся; никто не отрезается limit'ом «свежих»."""
+    settings = make_settings(
+        tmp_path,
+        FEED_VERIFY_PRICE_TOLERANCE=0.05,
+        FEED_VERIFY_INTERVAL_SEC=600,
+        FEED_VERIFY_MAX_PER_PASS=2,
+    )
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+
+    calls: list[str] = []
+
+    async def fake_item(addr: str):
+        calls.append(addr)
+        return {}  # все сняты с продажи — все должны быть удалены за 2 прохода
+
+    monkeypatch.setattr(market, "fetch_tonapi_item", fake_item)
+    for suffix, days in (("a", 6.0), ("b", 5.0), ("c", 4.0)):
+        await _insert_signal(
+            db, f"https://getgems.io/nft/EQ{suffix}", 52.0,
+            source="getgems", gift=f"Gift {suffix.upper()}", floor=53.59,
+            item_address=f"EQ{suffix}", created_days_ago=days,
+        )
+
+    assert await engine.verify_feed() == 2  # только два старейших за проход
+    assert len(calls) == 2
+    assert await engine.verify_feed() == 1  # третий не потерялся
+    assert len(calls) == 3
+
+    from sqlalchemy import select
+
+    async with db.session() as session:
+        left = list((await session.execute(select(SnipeSignal))).scalars())
+    assert left == []
+
+
+async def test_verify_feed_skips_signal_without_any_address(tmp_path, db, monkeypatch):
+    """Адрес не достался ни из item_address, ни из ссылки — карточку не трогаем."""
+    settings = _mk_settings(tmp_path)
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+
+    async def fake_item(addr: str):
+        raise AssertionError("fetch_tonapi_item не должен вызываться без адреса")
+
+    monkeypatch.setattr(market, "fetch_tonapi_item", fake_item)
+    await _insert_signal(
+        db, "https://example.com/no-nft-address", 52.0,
+        source="getgems", item_address=None, created_days_ago=6.0,
+    )
+    assert await engine.verify_feed() == 0
+
+    from sqlalchemy import func, select
+
+    async with db.session() as session:
+        count = (await session.execute(select(func.count(SnipeSignal.id)))).scalar_one()
+    assert count == 1
+
+
+# ---------------------------------------------------------------------------
+# Fragment-аукцион: карточка живёт по ЖИВОЙ ставке (2026-11-25 — «2.0» в ленте
+# против 59 TON на странице лота)
+# ---------------------------------------------------------------------------
+
+def test_fragment_page_bid_parsed(tmp_path):
+    """Highest Bid — первое значение таблицы Highest Bid / Bid Step / Minimum Bid."""
+    market = MarketAPI(_mk_settings(tmp_path))
+    html = (
+        '<table class="table tm-table tm-table-fixed"><thead><tr>'
+        '<th>Highest Bid</th><th>Bid Step</th><th>Minimum Bid</th></tr></thead>'
+        '<tbody><tr>'
+        '<td><div class="table-cell"><div class="table-cell-value tm-value icon-before icon-ton">59</div>'
+        '<div class="table-cell-desc">~ $55.10</div></div></td>'
+        '<td><div class="table-cell"><div class="table-cell-value tm-value icon-before icon-ton">3</div></div></td>'
+        '<td><div class="table-cell"><div class="table-cell-value tm-value icon-before icon-ton">62</div></div></td>'
+        '</tr></tbody></table>'
+    )
+    assert market._parse_fragment_page_bid(html) == 59.0
+    # без таблицы ставок — не гадаем
+    assert market._parse_fragment_page_bid("<html>no bids</html>") is None
+
+
+async def test_verify_feed_reprices_fragment_auction_on_bid(tmp_path, db, monkeypatch):
+    """Ставку перебили 2.0 -> 59: карточка пересчитывается, а не висит старой."""
+    settings = _mk_settings(tmp_path)
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+
+    async def auction_state(_url: str):
+        return "auction"
+
+    async def live_bid(_url: str):
+        return 59.0
+
+    monkeypatch.setattr(market, "fetch_fragment_item_state", auction_state)
+    monkeypatch.setattr(market, "fetch_fragment_item_bid", live_bid)
+    await _insert_signal(
+        db, "https://fragment.com/gift/astralshard-4430", 2.0,
+        source="fragment", gift="Astral Shard", floor=132.57,
+        is_auction=True, auction_end_ts=time.time() + 3600, created_days_ago=5.0,
+    )
+
+    assert await engine.verify_feed() == 0  # ничего не удаляем — ставка ещё ниже флора
+    rows = await db.signals_for_verification("fragment", hours=24 * 7)
+    assert len(rows) == 1
+    assert rows[0].deal_price == 59.0
+    assert rows[0].discount_pct == 55.5  # (132.57 - 59) / 132.57
+
+
+async def test_verify_feed_removes_fragment_auction_when_bid_above_floor(
+    tmp_path, db, monkeypatch
+):
+    """Ставка перебила эталон — карточка больше не сделка, удаляется."""
+    settings = _mk_settings(tmp_path)
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+
+    async def auction_state(_url: str):
+        return "auction"
+
+    async def live_bid(_url: str):
+        return 59.0
+
+    monkeypatch.setattr(market, "fetch_fragment_item_state", auction_state)
+    monkeypatch.setattr(market, "fetch_fragment_item_bid", live_bid)
+    await _insert_signal(
+        db, "https://fragment.com/gift/astralshard-4430", 2.0,
+        source="fragment", gift="Astral Shard", floor=50.0,
+        is_auction=True, auction_end_ts=time.time() + 3600, created_days_ago=5.0,
+    )
+
+    assert await engine.verify_feed() == 1
+    assert await db.signals_for_verification("fragment", hours=24 * 7) == []
 
 
 async def test_verify_feed_keeps_getgems_when_fetch_fails(tmp_path, db, monkeypatch):

@@ -1,7 +1,9 @@
 """Эндпоинты рыночных данных: /api/gifts/floors и /api/gifts/feed."""
 from __future__ import annotations
 
+import json
 import logging
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -35,8 +37,12 @@ async def query_feed(
     max_price: float | None = None,
     limit: int | None = None,
     per_gift_limit: int | None = None,
+    kind: str | None = None,
 ) -> list[SnipeSignal]:
     """Выборка ленты: только сделки + фильтры коллекции/модели и диапазона цен.
+
+    ``kind`` — тип лота: ``sale`` (фикс-цена, покупка сразу) или
+    ``auction`` (торги, цена = текущая ставка). Без него — оба.
 
     Фильтры применяются в SQL, а не в браузере: иначе поиск по коллекции
     видел бы только последние N записей и терял сделки за их пределами.
@@ -59,6 +65,30 @@ async def query_feed(
         SnipeSignal.floor_price > 0,
         SnipeSignal.deal_price < SnipeSignal.floor_price,
     )
+    # Долгие дешёвые аукционы — витрина, а не сделка: не показываем даже
+    # строки, сохранённые до правила. Остаток > N дней и флор <= M TON
+    # отсекаем; на дорогих коллекциях (> M TON) долгие аукционы остаются.
+    try:
+        long_cutoff = int(time.time() + float(settings.AUCTION_LONG_REMAINING_DAYS) * 86400)
+        min_floor = float(settings.AUCTION_LONG_MIN_FLOOR_TON)
+    except (TypeError, ValueError):
+        long_cutoff, min_floor = 0, 0.0
+    stmt = stmt.where(
+        or_(
+            SnipeSignal.is_auction.is_(False),
+            SnipeSignal.auction_end_ts.is_(None),
+            SnipeSignal.auction_end_ts <= long_cutoff,
+            SnipeSignal.floor_price > min_floor,
+        )
+    )
+    # Тип лота считается в SQL по той же причине, что и остальные фильтры:
+    # клиентский отбор оставил бы в «Продаже» пустоту там, где первые
+    # N записей заняли аукционы.
+    lot_kind = str(kind or "").strip().lower()
+    if lot_kind == "sale":
+        stmt = stmt.where(SnipeSignal.is_auction.is_(False))
+    elif lot_kind == "auction":
+        stmt = stmt.where(SnipeSignal.is_auction.is_(True))
     needle = (q or "").strip()
     if needle:
         pattern = f"%{needle}%"
@@ -126,6 +156,17 @@ def _normalize_portals_url(url: str) -> str:
     return url
 
 
+def _floor_sources(sig: SnipeSignal) -> dict[str, Any] | None:
+    """JSON якорей флора модели из строки ленты; битая строка = нет якорей."""
+    if not getattr(sig, "floor_sources", None):
+        return None
+    try:
+        parsed = json.loads(sig.floor_sources)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _signal_to_dict(sig: SnipeSignal) -> dict[str, Any]:
     clean_addr = friendly_address(sig.item_address) if sig.item_address else None
     market_url = _normalize_portals_url(_normalize_getgems_url(sig.marketplace_url))
@@ -153,6 +194,10 @@ def _signal_to_dict(sig: SnipeSignal) -> dict[str, Any]:
         "backdrop": sig.backdrop,
         "symbol": sig.symbol,
         "floor_basis": sig.floor_basis,
+        "model_others": getattr(sig, "model_others", None),
+        # Якоря флора модели (базис model_floor): аски Portals/Fragment,
+        # средняя цена продаж — карточка подписывает, чем считана выгода.
+        "floor_sources": _floor_sources(sig),
         "tonkeeper_url": (
             f"https://app.tonkeeper.com/nft/{clean_addr}" if clean_addr else None
         ),
@@ -347,6 +392,7 @@ async def get_feed(
     min_price: float | None = Query(default=None, ge=0, description="Цена лота от, TON"),
     max_price: float | None = Query(default=None, ge=0, description="Цена лота до, TON"),
     limit: int | None = Query(default=None, ge=1, le=200),
+    kind: str | None = Query(default=None, max_length=16, description="sale | auction"),
 ) -> list[dict[str, Any]]:
     """Лента выгодных лотов (новее — выше) с фильтрами по коллекции и цене.
 
@@ -360,6 +406,7 @@ async def get_feed(
         min_price=min_price,
         max_price=max_price,
         limit=limit,
+        kind=kind,
     )
     return [_signal_to_dict(sig) for sig in signals]
 

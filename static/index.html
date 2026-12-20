@@ -98,9 +98,10 @@
             cursor: grabbing !important;
         }
 
-        /* Фильтры маркетов: 2x2 сетка в узком окне (mini size на ПК и смартфонах),
-           и ровная линия в 1 ряд при расширении окна (от 520px) */
-        #sourceFilters {
+        /* Фильтры маркетов и тип лота: 2x2 сетка в узком окне (mini size на ПК
+           и смартфонах), и ровная линия в 1 ряд при расширении окна (от 520px) */
+        #sourceFilters,
+        #kindFilters {
             display: grid !important;
             grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
             gap: 0.5rem !important;
@@ -108,7 +109,9 @@
         }
 
         #sourceFilters .source-chip,
-        #sourceFilters button {
+        #sourceFilters button,
+        #kindFilters .kind-chip,
+        #kindFilters button {
             width: 100% !important;
             display: inline-flex !important;
             align-items: center !important;
@@ -119,7 +122,8 @@
         }
 
         @media (min-width: 520px) {
-            #sourceFilters {
+            #sourceFilters,
+            #kindFilters {
                 display: flex !important;
                 flex-direction: row !important;
                 flex-wrap: nowrap !important;
@@ -129,7 +133,9 @@
             }
 
             #sourceFilters .source-chip,
-            #sourceFilters button {
+            #sourceFilters button,
+            #kindFilters .kind-chip,
+            #kindFilters button {
                 width: auto !important;
                 flex-shrink: 0 !important;
                 justify-content: flex-start !important;
@@ -548,6 +554,9 @@
                 </div>
             </div>
 
+            <!-- Тип лота: продажа (фикс-цена) или аукцион -->
+            <div id="kindFilters" class="mb-3"></div>
+
             <!-- Filter pills -->
             <div id="sourceFilters" class="mb-3"></div>
 
@@ -648,7 +657,7 @@
                         <p class="text-[10px] font-medium text-[#94A3B8]"><span data-i18n="calc.floorHint">Флор: </span><span id="calcFloorHint" class="num text-white font-bold">—</span></p>
                     </div>
                     <div class="flex items-center gap-2">
-                        <input id="calcBuyPrice" type="number" inputmode="decimal" step="0.1" min="0"
+                        <input id="calcBuyPrice" type="number" inputmode="decimal" step="0.01" min="0"
                                class="w-full bg-transparent border-0 outline-none text-2xl font-extrabold tracking-tight num text-white placeholder-[#475569]"
                                placeholder="0.0">
                         <span class="text-sm font-extrabold text-[#94A3B8]">TON</span>
@@ -1094,7 +1103,13 @@
                     .map(g => '<option value="' + esc(g.name) + '"></option>')
                     .join('');
             }
-            if (!state.calcGift || !GIFT_BY_NAME[state.calcGift.name]) state.calcGift = GIFTS[0];
+            if (state.calcGift && GIFT_BY_NAME[state.calcGift.name]) {
+                state.calcGift = GIFT_BY_NAME[state.calcGift.name];
+            } else {
+                state.calcGift = GIFTS[0];
+                state.calcModel = null;
+                $('#calcBuyPrice').value = '';
+            }
             if (!state.alertGift || !GIFT_BY_NAME[state.alertGift.name]) state.alertGift = GIFTS[0];
         }
 
@@ -1103,7 +1118,6 @@
             { id: 'd30',     labelKey: 'filters.d30', label: 'Скидка >30%' },
             { id: 'd50',     labelKey: 'filters.d50', label: 'Скидка >50%' },
             { id: 'profit',  labelKey: 'filters.profit', label: 'Профит >5 TON' },
-            { id: 'rare',    labelKey: 'filters.rare', label: 'С моделью' },
         ];
 
         /* ============================================================
@@ -1152,6 +1166,14 @@
             alerts: [],                    // saved personal alerts
             filter: 'hot',
             sourceFilter: 'all',           // all | getgems | portals (живые источники ленты)
+            // Тип лота: sale — фикс-цена, auction — торги, all — всё подряд.
+            // По умолчанию продажи: аукцион почти всегда стартует ниже флора.
+            kindFilter: (function () {
+                try {
+                    const saved = localStorage.getItem('gt_kind');
+                    return (saved === 'auction' || saved === 'all') ? saved : 'sale';
+                } catch (e) { return 'sale'; }
+            })(),
             // Фильтры ленты: коллекция/модель + диапазон цен (в TON).
             feedFilters: { q: '', minPrice: '', maxPrice: '' },
             floorQuery: '',                // поиск по каталогу подарков
@@ -1270,6 +1292,8 @@
                 'banned.title': 'Доступ заблокирован',
                 'banned.noReason': 'Причина не указана',
                 'filters.all_sources': 'Все источники',
+                'filters.kind.sale': 'Продажа',
+                'filters.kind.auction': 'Аукцион',
                 'filters.search': 'Коллекция или модель: Pepe, Leonardo…',
                 'filters.min': 'от, TON',
                 'filters.max': 'до, TON',
@@ -1278,7 +1302,6 @@
                 'filters.d30': 'Скидка >30%',
                 'filters.d50': 'Скидка >50%',
                 'filters.profit': 'Профит >5 TON',
-                'filters.rare': 'С моделью',
                 'range.any': 'Любая',
                 'range.le10': 'до 10',
                 'range.10_80': '10–80',
@@ -1332,17 +1355,18 @@
                 'calc.loadedToCalc': '{name} загружен в калькулятор',
                 'calc.collection': 'коллекция',
                 'calc.model': 'модель',
-                'calc.modelFloor': 'Модель · флор {floor} TON',
+                'calc.noQuote': 'Нет актуальной цены',
+                'calc.modelFloor': 'Модель · от {floor} TON',
                 'calc.collectionFloor': 'Коллекция · флор {floor} TON',
                 'calc.pickSub': '{n} коллекций · поиск по названию',
                 'calc.nothing': 'Ничего не найдено',
                 'calc.loadingModels': 'Загружаю модели…',
-                'calc.modelsCount': '{n} моделей · флор по датасету',
+                'calc.modelsCount': '{n} моделей с предложениями',
                 'calc.modelsMissing': 'Модели не найдены',
                 'calc.modelsFailed': 'Не удалось загрузить модели',
                 'calc.modelsUnavailable': 'Для этой коллекции нет цен по моделям',
                 'calc.searchPlaceholder': 'Поиск по названию NFT / номеру',
-                'floors.subtitle': '{n} коллекций · флор из датасета',
+                'floors.subtitle': '{n} коллекций · флоры коллекций',
                 'floors.history': ' · история 24ч копится',
                 'stats.inFeed': 'Сделок в ленте',
                 'stats.bestDeal': 'Лучшая сделка',
@@ -1385,6 +1409,8 @@
                 'banned.title': 'Access blocked',
                 'banned.noReason': 'No reason provided',
                 'filters.all_sources': 'All sources',
+                'filters.kind.sale': 'Sale',
+                'filters.kind.auction': 'Auction',
                 'filters.search': 'Collection or model: Pepe, Leonardo…',
                 'filters.min': 'from, TON',
                 'filters.max': 'to, TON',
@@ -1393,7 +1419,6 @@
                 'filters.d30': 'Discount >30%',
                 'filters.d50': 'Discount >50%',
                 'filters.profit': 'Profit >5 TON',
-                'filters.rare': 'With Model',
                 'range.any': 'Any',
                 'range.le10': '≤ 10',
                 'range.10_80': '10–80',
@@ -1447,17 +1472,18 @@
                 'calc.loadedToCalc': '{name} loaded into calculator',
                 'calc.collection': 'collection',
                 'calc.model': 'model',
-                'calc.modelFloor': 'Model · floor {floor} TON',
+                'calc.noQuote': 'No current price',
+                'calc.modelFloor': 'Model · from {floor} TON',
                 'calc.collectionFloor': 'Collection · floor {floor} TON',
                 'calc.pickSub': '{n} collections · search by name',
                 'calc.nothing': 'Nothing found',
                 'calc.loadingModels': 'Loading models…',
-                'calc.modelsCount': '{n} models · dataset floors',
+                'calc.modelsCount': '{n} models with listings',
                 'calc.modelsMissing': 'No models found',
                 'calc.modelsFailed': 'Failed to load models',
                 'calc.modelsUnavailable': 'No model prices for this collection',
                 'calc.searchPlaceholder': 'Search NFT / number',
-                'floors.subtitle': '{n} collections · dataset floors',
+                'floors.subtitle': '{n} collections · collection floors',
                 'floors.history': ' · 24h history is building',
                 'stats.inFeed': 'Deals in feed',
                 'stats.bestDeal': 'Best deal',
@@ -1547,6 +1573,7 @@
             if (createLabel) createLabel.textContent = state.editingAlert ? t('alerts.saveChanges') : t('alerts.create');
             const calcSearch = $('#calcPickerSearch');
             if (calcSearch) calcSearch.placeholder = t('calc.searchPlaceholder');
+            renderKindFilters();
             renderQuickRanges();
             renderProfile();
             renderFeed();
@@ -2152,6 +2179,41 @@
             makeHorizontalScrollable(wrap);
         }
 
+        // Тип лота: продажа (фикс-цена, покупка сразу) или аукцион (торги,
+        // цена = текущая ставка). Две кнопки-переключателя: нажатие на
+        // активную снимает отбор — в ленте и продажи, и аукционы.
+        const KIND_LIST = [
+            { id: 'sale', labelKey: 'filters.kind.sale', icon: 'i-bolt',
+              active: 'bg-[#00E676]/15 text-[#00E676] border-[#00E676]/40 shadow-[0_0_12px_rgba(0,230,118,0.18)]' },
+            { id: 'auction', labelKey: 'filters.kind.auction', icon: 'i-clock',
+              active: 'bg-[#FF8A00]/15 text-[#FF8A00] border-[#FF8A00]/40 shadow-[0_0_12px_rgba(255,138,0,0.18)]' },
+        ];
+
+        function renderKindFilters() {
+            const wrap = $('#kindFilters');
+            if (!wrap) return;
+            wrap.innerHTML = KIND_LIST.map(k => {
+                const active = state.kindFilter === k.id;
+                return '<button data-kind="' + k.id + '" class="kind-chip px-3 py-2 rounded-full text-[10px] font-extrabold uppercase tracking-widest border transition-all inline-flex items-center justify-center gap-1.5 ' +
+                    (active
+                        ? k.active
+                        : 'bg-[#0B0E17]/65 text-[#475569] border-white/[0.05] hover:text-[#94A3B8]') + '">' +
+                    iconSvg(k.icon, 'w-3 h-3 shrink-0') + '<span>' + esc(t(k.labelKey)) + '</span></button>';
+            }).join('');
+
+            wrap.querySelectorAll('[data-kind]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const kind = btn.getAttribute('data-kind');
+                    state.kindFilter = state.kindFilter === kind ? 'all' : kind;
+                    try { localStorage.setItem('gt_kind', state.kindFilter); } catch (e) { /* приватный режим */ }
+                    haptic('light');
+                    renderKindFilters();
+                    refreshFeed();
+                });
+            });
+            makeHorizontalScrollable(wrap);
+        }
+
         function renderFilters() {
             const wrap = $('#feedFilters');
             wrap.innerHTML = FILTERS.map(f => {
@@ -2196,7 +2258,9 @@
 
         function feedFiltersActive() {
             const f = state.feedFilters;
-            return !!(f.q.trim() || f.minPrice !== '' || f.maxPrice !== '');
+            // Явно выбранный «Аукцион» — тоже фильтр: если аукционов нет,
+            // честнее сказать «под фильтры сделок нет», а не «радар сканирует».
+            return !!(f.q.trim() || f.minPrice !== '' || f.maxPrice !== '' || state.kindFilter === 'auction');
         }
 
         function feedQueryParams(extra) {
@@ -2207,6 +2271,11 @@
             const max = parseFloat(f.maxPrice);
             if (Number.isFinite(min)) params.set('min_price', String(min));
             if (Number.isFinite(max)) params.set('max_price', String(max));
+            // Тип лота отсеивает бэкенд: иначе «Продажа» показывала бы пустоту
+            // там, где первые N записей выдачи заняли аукционы.
+            if (state.kindFilter === 'sale' || state.kindFilter === 'auction') {
+                params.set('kind', state.kindFilter);
+            }
             Object.keys(extra || {}).forEach(key => params.set(key, extra[key]));
             return params;
         }
@@ -2248,9 +2317,18 @@
             makeHorizontalScrollable(wrap);
         }
 
+        function hasModelFloorAnchor(sig) {
+            if (!String(sig.floor_basis || '').startsWith('model_floor:')) return true;
+            const sources = sig.floor_sources;
+            const anchor = Number(sources?.getgems);
+            const floor = Number(sig.floor_price);
+            return sources?.confirmed === true && Number.isFinite(anchor) && floor > 0 && floor <= anchor;
+        }
+
         function applyFeedList(rawList, animate) {
             const normalize = isTelegramEnv ? normalizeSignal : normalizeBackendSignal;
-            const items = (rawList || []).map(normalize).sort((a, b) => b._ts - a._ts);
+            // Исключаем старые неподтверждённые скидки также из статистики.
+            const items = (rawList || []).map(normalize).filter(hasModelFloorAnchor).sort((a, b) => b._ts - a._ts);
             const fresh = new Set();
             items.forEach(sig => {
                 if (!state.knownFeedUrls.has(sig._key)) {
@@ -2276,6 +2354,9 @@
 
         function feedMatchesFilter(sig) {
             const source = sig.source || 'getgems';
+            // Тип лота: та же проверка, что и в SQL бэкенда, — для офлайн-демо.
+            if (state.kindFilter === 'sale' && sig.is_auction) return false;
+            if (state.kindFilter === 'auction' && !sig.is_auction) return false;
             // Фильтр MRKT — связки: лот дешевле топ-бида автобая MRKT.
             if (state.sourceFilter === 'mrkt') {
                 const info = state.floors[sig.gift_name] || {};
@@ -2305,7 +2386,6 @@
             if (state.filter === 'd30') return sig.discount_pct >= HOT_THRESHOLD;
             if (state.filter === 'd50') return sig.discount_pct >= 50;
             if (state.filter === 'profit') return sig.net_profit_ton >= 5;
-            if (state.filter === 'rare') return !!(sig.model || (sig.floor_basis && String(sig.floor_basis).startsWith('model:')));
             const g = GIFT_BY_NAME[sig.gift_name];
             return !!g && g.id === state.filter;
         }
@@ -2362,20 +2442,54 @@
                         ? 'Open in Tonnel'
                         : 'Snipe on ' + marketLabel));
             const modelName = sig.model || '';
-            // Эталон — флор этой модели (Leonardo у Plush Pepe), а не общий
-            // флор коллекции: подписываем, с чем именно сравнивали цену.
-            const basisModel = String(sig.floor_basis || '').startsWith('model:')
-                ? String(sig.floor_basis).slice(6) : '';
+            // Эталон — флор этой модели, а не общий флор коллекции: подписываем,
+            // с чем именно сравнивали цену. «model:» — датасет (Plush Pepe),
+            // «model_floor:» — флор модели по площадкам и продажам.
+            const rawBasis = String(sig.floor_basis || '');
+            const basisModel = rawBasis.startsWith('model:')
+                ? rawBasis.slice(6)
+                : (rawBasis.startsWith('model_floor:') ? rawBasis.slice(12) : '');
+            const others = parseInt(sig.model_others, 10) || 0;
+            // «model_floor:» — флор модели по площадкам (Getgems, Portals, Fragment) и
+            // продажам. Якоря перечисляем в карточке: видно, чем именно
+            // посчитана выгода, а не «соседний лот подорожал».
+            const isModelFloor = rawBasis.startsWith('model_floor:');
+            const sources = isModelFloor && sig.floor_sources && typeof sig.floor_sources === 'object'
+                ? sig.floor_sources : null;
+            const anchors = [];
+            if (sources && Number(sources.portals) > 0) anchors.push('Portals ' + fmtTon(Number(sources.portals)));
+            if (sources && Number(sources.getgems) > 0) anchors.push('Getgems ' + fmtTon(Number(sources.getgems)));
+            if (sources && Number(sources.fragment) > 0) anchors.push('Fragment ' + fmtTon(Number(sources.fragment)));
+            if (sources && Number(sources.sale) > 0) anchors.push('Sales avg ' + fmtTon(Number(sources.sale)));
+            const recentSales = sources && Array.isArray(sources.recent_sales)
+                ? sources.recent_sales.slice(0, 3).map(sale => {
+                    const price = Number(sale && sale.price);
+                    if (!Number.isFinite(price) || price <= 0) return '';
+                    const date = String(sale.date || '');
+                    const dateLabel = date.length >= 10 ? date.slice(8, 10) + '.' + date.slice(5, 7) : '';
+                    return fmtTon(price) + (dateLabel ? ' (' + dateLabel + ')' : '');
+                }).filter(Boolean)
+                : [];
+            const bySales = !!(sources && sources.by === 'sale');
             const floorLabel = basisModel
-                ? ('Floor · ' + esc(basisModel))
-                : (String(sig.floor_basis || '') === 'mrkt_bid' ? 'MRKT автобай' : 'Floor');
+                ? ('Floor · ' + esc(basisModel) + (isModelFloor && others ? ' · ' + others + ' др.' : ''))
+                : (rawBasis === 'mrkt_bid' ? 'MRKT автобай' : 'Floor');
+            const belowLabel = !isModelFloor
+                ? 'Below Floor'
+                : (sources ? (bySales ? 'Below Recent Sales' : 'Below Market Floor') : 'Below Model Floor');
+            const anchorsLine = anchors.length
+                ? '<p class="text-[10px] text-[#94A3B8] num mt-2 text-left">' + esc(anchors.join(' · ')) + '</p>'
+                : '';
+            const recentSalesLine = recentSales.length
+                ? '<p class="text-[10px] text-[#94A3B8] num mt-1 text-left">Latest Fragment sales, TON: ' + esc(recentSales.join(' · ')) + '</p>'
+                : '';
             const traits = [sig.backdrop, sig.symbol].map(traitChip).join('');
 
             const badge = isAuction
                 ? '<span class="bg-[#FF8A00]/15 text-[#FF8A00] border border-[#FF8A00]/30 text-[10px] font-extrabold uppercase tracking-widest px-2.5 py-1 rounded-md inline-flex items-center gap-1">' + iconSvg('i-clock', 'w-3 h-3') + 'Аукцион −' + fmtTon(sig.discount_pct, 1) + '%</span>'
                 : (isHot
                     ? '<span class="ember-gradient text-[#0B0E17] text-[10px] font-extrabold uppercase tracking-widest px-2.5 py-1 rounded-md inline-flex items-center gap-1">' + iconSvg('i-flame', 'w-3 h-3') + 'Hot Liquidation −' + fmtTon(sig.discount_pct, 1) + '%</span>'
-                    : '<span class="bg-[#00E676]/15 text-[#00E676] border border-[#00E676]/30 text-[10px] font-extrabold uppercase tracking-widest px-2.5 py-1 rounded-md inline-flex items-center gap-1">' + iconSvg('i-bolt', 'w-3 h-3') + '−' + fmtTon(sig.discount_pct, 1) + '% Below Floor</span>');
+                    : '<span class="bg-[#00E676]/15 text-[#00E676] border border-[#00E676]/30 text-[10px] font-extrabold uppercase tracking-widest px-2.5 py-1 rounded-md inline-flex items-center gap-1">' + iconSvg('i-bolt', 'w-3 h-3') + '−' + fmtTon(sig.discount_pct, 1) + '% ' + belowLabel + '</span>');
             // Таймер аукциона рядом с бейджем: «до конца 17 ч 03 мин».
             const auctionTimer = isAuction && sig.auction_end_ts ? auctionTimeLeft(sig.auction_end_ts) : null;
 
@@ -2425,10 +2539,14 @@
                             '<p class="text-[10px] font-medium text-[#475569] num mt-0.5">' + fmtUsd(sig.floor_price) + '</p>' +
                         '</div>' +
                     '</div>' +
+                    anchorsLine +
+                    recentSalesLine +
                 '</div>' +
 
+                // Пояснение без лишней строки: в заголовке сразу видно, что
+                // net уже за вычетом комиссии маркета и газа сети.
                 '<div class="flex items-center justify-between mb-3 px-1">' +
-                    '<p class="text-[10px] text-[#475569] uppercase font-bold tracking-widest">Profit (Net After Fees)</p>' +
+                    '<p class="text-[10px] text-[#475569] uppercase font-bold tracking-widest">Profit after ' + (getMarketFee(sig.source) * 100).toFixed(0) + '% fee + gas</p>' +
                     '<p class="num text-sm font-extrabold text-[#00E676]">+' + fmtTon(sig.net_profit_ton) + ' TON' +
                       ' <span class="text-[#94A3B8] font-bold">(' + fmtUsd(sig.net_profit_ton) + ')</span></p>' +
                 '</div>' +
@@ -2639,17 +2757,19 @@
             });
         }
 
-        // Флор для калькулятора: флор выбранной модели, иначе флор коллекции.
+        // Если модель снята с продажи, её цену не заменяем флором коллекции.
         function calcFloor() {
             const model = state.calcModel;
-            if (model && Number.isFinite(Number(model.floor)) && Number(model.floor) > 0) {
-                return Number(model.floor);
+            if (model) {
+                const price = Number(model.floor);
+                return Number.isFinite(price) && price > 0 ? price : null;
             }
             const info = state.floors[state.calcGift.name];
             if (info && Number.isFinite(Number(info.floor)) && Number(info.floor) > 0) {
                 return Number(info.floor);
             }
-            return Number(state.calcGift.baseFloor || 0);
+            const base = Number(state.calcGift.baseFloor);
+            return Number.isFinite(base) && base > 0 ? base : null;
         }
 
         function renderCalcChips() {
@@ -2661,9 +2781,9 @@
             const model = state.calcModel;
             title.textContent = model ? (gift.name + ' · ' + model.name) : gift.name;
             const floor = calcFloor();
-            subtitle.textContent = model
-                ? t('calc.modelFloor', { floor: fmtTon(floor, 1) })
-                : t('calc.collectionFloor', { floor: fmtTon(floor, 1) });
+            subtitle.textContent = floor === null
+                ? t('calc.noQuote')
+                : t(model ? 'calc.modelFloor' : 'calc.collectionFloor', { floor: fmtTon(floor, 2) });
             if (icon) {
                 icon.innerHTML = imgTag(gift.image, gift.name, 'w-10 h-10 object-cover');
             }
@@ -2673,10 +2793,8 @@
             state.calcGift = gift;
             state.calcModel = model || null;
             renderCalcChips();
-            const floor = calcFloor();
-            $('#calcFloorHint').textContent = fmtTon(floor, 1) + ' TON';
-            // default buy price: 20% below floor
-            $('#calcBuyPrice').value = (floor * 0.8).toFixed(1);
+            // Покупатель вводит цену своего лота. Не придумываем скидку 20%.
+            $('#calcBuyPrice').value = '';
             recalcFlip();
         }
 
@@ -2737,7 +2855,7 @@
                         image: imgTag(g.image, g.name, 'w-9 h-9 object-cover'),
                         title: g.name,
                         subtitle: g.asset && g.asset !== g.name ? g.asset : t('calc.collection'),
-                        value: floor !== null ? fmtTon(floor, 1) + ' TON' : '—',
+                        value: floor > 0 ? fmtTon(floor, 2) + ' TON' : '—',
                     });
                 }).join('');
                 list.querySelectorAll('[data-pick-gift]').forEach(btn => {
@@ -2782,7 +2900,7 @@
                 image: m.image ? imgTag(m.image, m.name, 'w-9 h-9 object-cover') : null,
                 title: m.name,
                 subtitle: t('calc.model'),
-                value: fmtTon(m.floor, 1) + ' TON',
+                value: fmtTon(m.floor, 2) + ' TON',
             })).join('');
             list.querySelectorAll('[data-pick-model]').forEach(btn => {
                 btn.addEventListener('click', () => {
@@ -2792,32 +2910,54 @@
                     haptic('medium');
                     closeCalcPicker();
                     selectCalcGift(gift, model);
-                    toast(gift.name + ' · ' + model.name + ' — ' + fmtTon(model.floor, 1) + ' TON');
+                    toast(gift.name + ' · ' + model.name + ' — ' + fmtTon(model.floor, 2) + ' TON');
                 });
             });
         }
 
-        async function loadCalcModels(giftName) {
-            state.modelsByGift[giftName] = undefined;
-            renderCalcPicker();
-            try {
+        const modelRequests = new Map();
+        async function loadCalcModels(giftName, background = false) {
+            if (!background) {
+                state.modelsByGift[giftName] = undefined;
+                renderCalcPicker();
+            }
+            if (modelRequests.has(giftName)) return modelRequests.get(giftName);
+            const request = (async () => {
                 const path = (isTelegramEnv ? '/api/gifts/models?name=' : '/api/demo/models?name=') +
                     encodeURIComponent(giftName);
-                const data = await api(path);
-                state.modelsByGift[giftName] = Array.isArray(data.models) ? data.models : [];
-            } catch (e) {
-                state.modelsByGift[giftName] = null;
-            }
-            renderCalcPicker();
+                let models = null;
+                try {
+                    const data = await api(path);
+                    models = Array.isArray(data.models) ? data.models.filter(m =>
+                        m && m.name && Number.isFinite(Number(m.floor)) && Number(m.floor) > 0
+                    ) : [];
+                } catch (e) { /* без котировки не показываем расчёт */ }
+                state.modelsByGift[giftName] = models;
+                if (state.calcGift.name === giftName && state.calcModel) {
+                    const name = state.calcModel.name;
+                    state.calcModel = (models || []).find(m => m.name === name) || { name, floor: null };
+                    renderCalcChips();
+                    recalcFlip();
+                }
+                if (state.calcPicker.gift?.name === giftName) renderCalcPicker();
+            })();
+            modelRequests.set(giftName, request);
+            try { await request; } finally { modelRequests.delete(giftName); }
+        }
+
+        function refreshCalcFloor() {
+            renderCalcChips();
+            recalcFlip();
+            if (state.calcModel) loadCalcModels(state.calcGift.name, true);
         }
 
         function recalcFlip() {
             const floor = calcFloor();
             const buy = parseFloat($('#calcBuyPrice').value);
 
-            $('#calcFloorHint').textContent = fmtTon(floor, 1) + ' TON';
+            $('#calcFloorHint').textContent = floor === null ? '—' : fmtTon(floor, 2) + ' TON';
 
-            if (isNaN(buy) || buy <= 0) {
+            if (floor === null || !Number.isFinite(buy) || buy <= 0) {
                 $('#calcNet').textContent = '—';
                 $('#calcNet').className = 'num text-3xl font-extrabold tracking-tight text-white';
                 $('#calcRoi').textContent = '—';
@@ -2836,17 +2976,17 @@
             const breakeven = floor * (1 - activeFee) - TON_GAS; // max buy price for zero profit
 
             const netEl = $('#calcNet');
-            netEl.textContent = (net >= 0 ? '+' : '') + fmtTon(net) + ' TON';
+            netEl.textContent = (net >= 0 ? '+' : '') + fmtTon(net, 2) + ' TON';
             netEl.className = 'num text-3xl font-extrabold tracking-tight ' + (net >= 0 ? 'text-[#00E676] text-glow-emerald' : 'text-[#E52E71]');
 
             const roiEl = $('#calcRoi');
             roiEl.textContent = (roi >= 0 ? 'ROI +' : 'ROI ') + roi.toFixed(1) + '%';
             roiEl.className = 'num text-sm font-extrabold ' + (roi >= 0 ? 'text-[#00E676]' : 'text-[#E52E71]');
 
-            $('#calcSellLine').textContent = fmtTon(floor, 1) + ' TON';
+            $('#calcSellLine').textContent = fmtTon(floor, 2) + ' TON';
             const feeAmountEl = $('#calcFeeAmount');
             if (feeAmountEl) feeAmountEl.textContent = fmtTon(feeTon, 2) + ' TON';
-            $('#calcBreakeven').textContent = fmtTon(breakeven) + ' TON';
+            $('#calcBreakeven').textContent = fmtTon(breakeven, 2) + ' TON';
         }
 
         /* ============================================================
@@ -3283,10 +3423,14 @@
                 image_url: raw.image_url || null,
                 item_address: raw.item_address || null,
                 source: raw.source || 'getgems',
+                is_auction: !!raw.is_auction,
+                auction_end_ts: raw.auction_end_ts ?? null,
                 model: raw.model || null,
                 backdrop: raw.backdrop || null,
                 symbol: raw.symbol || null,
                 floor_basis: raw.floor_basis || null,
+                model_others: raw.model_others ?? null,
+                floor_sources: raw.floor_sources || null,
                 created_at: raw.created_at,
                 _ts: isNaN(ts) ? Date.now() : ts,
                 _key: raw.marketplace_url,
@@ -3329,7 +3473,7 @@
                     });
                     applyCatalog(floors);
                     renderFloors();
-                    recalcFlip();
+                    refreshCalcFloor();
                 } catch (e) { /* keep old floors */ }
             }, 30000);
         }
@@ -3339,6 +3483,7 @@
            ============================================================ */
 
         function renderAll() {
+            renderKindFilters();
             renderSourceFilters();
             renderFilters();
             renderQuickRanges();
@@ -3506,7 +3651,7 @@
             $('#buyProBtn').addEventListener('click', buyPro);
 
             // Подключаем горизонтальный скролл (колесиком мыши и drag-перетаскиванием)
-            document.querySelectorAll('.overflow-x-auto, .h-scrollable, #feedFilters, #feedQuickRanges, #sourceFilters, #alertGiftChips, #discountFilterChips').forEach(makeHorizontalScrollable);
+            document.querySelectorAll('.overflow-x-auto, .h-scrollable, #feedFilters, #feedQuickRanges, #kindFilters, #sourceFilters, #alertGiftChips, #discountFilterChips').forEach(makeHorizontalScrollable);
 
             // Блокируем выделение текста и перетаскивание картинок мышью на ПК
             document.addEventListener('selectstart', (e) => {
@@ -3542,10 +3687,14 @@
                 image_url: raw.image_url || null,
                 item_address: raw.item_address || null,
                 source: raw.source || 'getgems',
+                is_auction: !!raw.is_auction,
+                auction_end_ts: raw.auction_end_ts ?? null,
                 model: raw.model || null,
                 backdrop: raw.backdrop || null,
                 symbol: raw.symbol || null,
                 floor_basis: raw.floor_basis || null,
+                model_others: raw.model_others ?? null,
+                floor_sources: raw.floor_sources || null,
                 marketplace_url: raw.marketplace_url,
                 created_at: raw.created_at,
                 _ts: isNaN(ts) ? Date.now() : ts,
@@ -3606,7 +3755,7 @@
                         });
                         applyCatalog(latest);
                         renderFloors();
-                        recalcFlip();
+                        refreshCalcFloor();
                     } catch (e) { /* keep old floors */ }
                 }, 30000);
 

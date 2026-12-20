@@ -54,6 +54,7 @@ async def demo_feed(
     q: str | None = Query(default=None, max_length=64, description="Поиск по имени"),
     min_price: float | None = Query(default=None, ge=0),
     max_price: float | None = Query(default=None, ge=0),
+    kind: str | None = Query(default=None, max_length=16, description="sale | auction"),
 ) -> list[dict[str, Any]]:
     """Публичная демо-лента горячих предложений с защитой платной модели и лимитом запросов."""
     demo_limiter.check(request)
@@ -64,6 +65,7 @@ async def demo_feed(
         min_price=min_price,
         max_price=max_price,
         limit=count,
+        kind=kind,
     )
     return [_demo_signal_to_dict(sig) for sig in signals]
 
