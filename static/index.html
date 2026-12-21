@@ -108,6 +108,10 @@
             margin-bottom: 0.75rem !important;
         }
 
+        #sourceFilters:empty {
+            display: none !important;
+        }
+
         #sourceFilters .source-chip,
         #sourceFilters button,
         #kindFilters .kind-chip,
@@ -2149,8 +2153,8 @@
         // (купил на входе — продал в MRKT по их ставке).
         const SOURCE_LIST = [
             { id: 'all', labelKey: 'filters.all_sources', fallback: 'Все источники' },
-            { id: 'portals', label: 'Portals' },
-            { id: 'getgems', label: 'Getgems' },
+            { id: 'portals', label: 'Portals', saleOnly: true },
+            { id: 'getgems', label: 'Getgems', saleOnly: true },
             { id: 'mrkt', label: 'MRKT' },
         ];
 
@@ -2164,10 +2168,17 @@
             const wrap = $('#sourceFilters');
             if (!wrap) return;
             const hasMrktBids = Object.values(state.floors).some(f => f && Number(f.mrktBid) > 0);
-            const sources = SOURCE_LIST.filter(s => s.id !== 'mrkt' || hasMrktBids);
+            const sources = SOURCE_LIST.filter(s =>
+                !(s.saleOnly && state.kindFilter === 'auction') && (s.id !== 'mrkt' || hasMrktBids)
+            );
             const valid = new Set(sources.map(s => s.id));
             if (!valid.has(state.sourceFilter)) {
                 state.sourceFilter = 'all';
+            }
+            // Если остался только пункт «Все источники», выбирать нечего.
+            if (sources.length === 1) {
+                wrap.replaceChildren();
+                return;
             }
             wrap.innerHTML = sources.map(s => {
                 const active = state.sourceFilter === s.id;
@@ -2201,6 +2212,7 @@
         ];
 
         function renderKindFilters() {
+            renderSourceFilters();
             const wrap = $('#kindFilters');
             if (!wrap) return;
             wrap.innerHTML = KIND_LIST.map(k => {
@@ -2219,6 +2231,7 @@
                     try { localStorage.setItem('gt_kind', state.kindFilter); } catch (e) { /* приватный режим */ }
                     haptic('light');
                     renderKindFilters();
+                    renderFeed();
                     refreshFeed();
                 });
             });
@@ -3527,7 +3540,6 @@
 
         function renderAll() {
             renderKindFilters();
-            renderSourceFilters();
             renderFilters();
             renderQuickRanges();
             renderFeed();
