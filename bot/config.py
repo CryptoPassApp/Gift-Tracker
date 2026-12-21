@@ -228,15 +228,6 @@ class Settings(BaseSettings):
     FRAGMENT_SALES_SCAN_PER_PASS: int = Field(default=12, ge=1, le=60)
     FRAGMENT_SALES_TTL_SEC: float = 120.0
 
-    # ---------- Снапшот-эталон сделок ----------
-    # «Сделка = лот ниже флора» невозможна, если эталон обновлять мгновенно:
-    # самый дешёвый лот ВСЕГДА стоит ровно на своём флоре (проверено 11.12:
-    # 248 лотов, min ratio ровно 1.0). Эталон фиксируется на
-    # REFERENCE_FLOOR_TTL_SEC и обновляется по истечении — ловим новые
-    # андеркаты (лот ниже флора на момент последнего снапшота), которые
-    # рынок ещё не съел. 600с = окно сделки ~5-10 минут, как у снайперов.
-    REFERENCE_FLOOR_TTL_SEC: float = Field(default=600.0, ge=60, le=7200)
-
     # ---------- Монетизация (Telegram Stars) ----------
     PRO_MONTH_STARS: int = 150
     PRO_LIFETIME_STARS: int = 999

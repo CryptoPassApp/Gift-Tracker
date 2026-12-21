@@ -177,12 +177,12 @@ async def test_verify_feed_updates_floor_to_current_market(tmp_path, db, monkeyp
 
     monkeypatch.setattr(market, "get_floors", fresh_floors)
 
-    # сделка ниже нового флора — остаётся, эталон 15 -> 14, дисконт от 14
+    # Сверяем обе сделки по общему рыночному минимуму.
     await _insert_signal(
         db, "https://getgems.io/nft/0:aaa", 12.0,
         source="getgems", floor_basis="collection", gift="Mad Pumpkin", floor=15.0,
     )
-    # флор не менялся — карточка не трогается
+    # Даже при неизменной цене на площадке.
     await _insert_signal(
         db, "https://getgems.io/nft/0:bbb", 12.0,
         source="getgems", floor_basis="collection", gift="Mad Pumpkin", floor=14.0,
@@ -197,12 +197,12 @@ async def test_verify_feed_updates_floor_to_current_market(tmp_path, db, monkeyp
             for s in (await session.execute(select(SnipeSignal))).scalars()
         }
     refreshed = left["https://getgems.io/nft/0:aaa"]
-    assert refreshed.floor_price == 14.0
-    assert refreshed.discount_pct == 14.3  # (14 - 12) / 14
-    assert refreshed.net_profit_ton == 1.22  # 14*0.95 - 12 - 0.08
-    untouched = left["https://getgems.io/nft/0:bbb"]
-    assert untouched.floor_price == 14.0
-    assert untouched.discount_pct == 3.0  # из фикстуры, не пересчитывался
+    assert refreshed.floor_price == 13.6
+    assert refreshed.discount_pct == 11.8
+    assert refreshed.net_profit_ton == 0.84
+    second = left["https://getgems.io/nft/0:bbb"]
+    assert second.floor_price == 13.6
+    assert second.discount_pct == 11.8
 
 
 async def test_verify_feed_keeps_rows_on_network_failure(tmp_path, db, monkeypatch):
@@ -713,3 +713,84 @@ async def test_verify_feed_keeps_when_interface_unknown(tmp_path, db, monkeypatc
     async with db.session() as session:
         count = (await session.execute(select(func.count(SnipeSignal.id)))).scalar_one()
     assert count == 1
+
+
+async def test_feed_excludes_ended_auction_without_background_cleanup(db, settings):
+    from api.routes.gifts import query_feed
+
+    for n, end in enumerate((time.time() - 10, time.time() + 600, None)):
+        await _insert_signal(db, f"https://fragment.com/gift/icecream-{n}", 10,
+                             source="fragment", is_auction=True, auction_end_ts=end)
+    for kind in (None, "auction"):
+        rows = await query_feed(db, settings, kind=kind)
+        assert len(rows) == 2
+        assert all(s.auction_end_ts is None or s.auction_end_ts > time.time() for s in rows)
+
+
+async def test_mrkt_bid_must_be_fresh_and_profitable(db, settings, monkeypatch):
+    from api.routes.gifts import query_feed
+    from unittest.mock import AsyncMock
+
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+    url = "https://getgems.io/nft/item"
+    await _insert_signal(db, url, 10, source="getgems", floor_basis="mrkt_bid", floor=20)
+    bids = {"Sharp Tongue": {"price": 14.0}}
+    monkeypatch.setattr(market, "_mrkt_top_bids", AsyncMock(return_value=bids))
+    assert not await query_feed(db, settings, market=market)
+    assert await engine.verify_feed() == 0
+    row, = await query_feed(db, settings, market=market)
+    assert row.floor_price == 14.0 and row.discount_pct == 28.6
+    assert row.net_profit_ton == 3.22
+    bids.clear()
+    assert not await query_feed(db, settings, market=market)
+    assert await engine.verify_feed() == 1
+    await _insert_signal(db, url, 10, source="getgems", floor_basis="mrkt_bid", floor=20)
+    bids["Sharp Tongue"] = {"price": 10.1}
+    assert await engine.verify_feed() == 1
+
+
+async def test_seen_cache_tracks_pruning_and_confirmed_delisting(db, settings, monkeypatch):
+    from sqlalchemy import update
+    from unittest.mock import AsyncMock
+    from bot.models import SeenLot
+
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+    url = f"https://t.me/portals_market_bot/market?startapp=gift_{U1}"
+    assert await engine._claim_lot(url)
+    assert not await engine._claim_lot(url)
+    async with db.session() as session:
+        await session.execute(update(SeenLot).values(seen_at=datetime.utcnow() - timedelta(days=10)))
+    assert await db.prune_seen_lots(7) == 1
+    assert await engine._claim_lot(url)
+    await _insert_signal(db, url, 12)
+    from bot.services.market_api import Lot
+    market._portals_cache = [Lot("Sharp Tongue", "#6344", 12, url, source="portals")]
+    monkeypatch.setattr(market, "fetch_portals_item", AsyncMock(return_value={"status": "sold"}))
+    assert await engine.verify_feed() == 1
+    assert market._portals_cache == []
+    assert await engine._claim_lot(url)
+    assert not await engine._claim_lot(url)
+
+
+async def test_getgems_deadline_and_extension_survive_unchanged_bid(db, settings, monkeypatch):
+    from api.routes.gifts import query_feed
+    from unittest.mock import AsyncMock
+
+    market = MarketAPI(settings)
+    engine = SniperEngine(market, db, Notifier(settings), settings)
+    await _no_floors(monkeypatch, market)
+    await _insert_signal(db, "https://getgems.io/nft/EQabc", 12, source="getgems", is_auction=True)
+    monkeypatch.setattr(market, "fetch_tonapi_item",
+                        AsyncMock(return_value={"sale": {"address": "EQsale"}}))
+    for hours in (1, 2):
+        end = int(time.time() + 3600 * hours)
+        monkeypatch.setattr(market, "getgems_auction_state", AsyncMock(return_value={
+            "accepting_bids": True, "last_bid_ton": 12, "end_time": end,
+        }))
+        assert await engine.verify_feed() == 0
+        row, = await query_feed(db, settings, kind="auction")
+        assert row.auction_end_ts == end

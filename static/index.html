@@ -108,6 +108,8 @@
             margin-bottom: 0.75rem !important;
         }
 
+        #marketStatus:not([hidden]) ~ #app,
+        #marketStatus:not([hidden]) ~ nav,
         #sourceFilters:empty {
             display: none !important;
         }
@@ -485,9 +487,18 @@
     <!-- ============================================================
          APP CONTAINER
          ============================================================ -->
+    <div id="marketStatus" role="status" aria-live="polite" class="fixed inset-0 z-[150] bg-[#0B0E17] p-6 text-center">
+        <div class="max-w-sm mx-auto mt-[30vh]">
+            <p class="text-lg font-extrabold text-[#00F0FF]">Gift Tracker</p>
+            <p id="marketStatusText" class="my-4 text-sm text-[#CBD5E1]">Подключение к рынку…</p>
+            <button id="marketRetry" hidden class="rounded-full bg-[#00F0FF] text-[#0B0E17] px-5 py-2 text-sm font-bold">Повторить</button>
+        </div>
+    </div>
+
     <div id="app" class="relative max-w-[430px] mx-auto px-4 pt-5 pb-32">
 
         <!-- ================= HEADER (скрывается на вкладке Профиля) ================= -->
+        <p id="marketWarning" hidden role="status" class="mb-3 rounded-xl bg-[#322519] p-3 text-sm text-[#FFB04A]" data-i18n="market.stale">Не удалось обновить флоры. Показаны последние полученные цены.</p>
         <header id="appHeader" class="flex items-center justify-between mb-4">
             <div class="flex items-center gap-3">
                 <div class="w-10 h-10 rounded-xl overflow-hidden border border-[#00FFA3]/30 shadow-[0_0_20px_rgba(0,255,163,0.25)] flex items-center justify-center bg-[#0B0E17] flex-shrink-0">
@@ -508,21 +519,6 @@
                 FREE
             </div>
         </header>
-
-        <!-- Demo mode banner (visible when opened outside Telegram / without backend) -->
-        <div id="demoBadge" class="hidden mb-3 rounded-xl ember-gradient p-[1px]">
-            <div class="rounded-[11px] bg-[#0B0E17] px-3.5 py-2.5 flex items-center gap-2.5">
-                <svg class="w-5 h-5 text-[#FF8A00] shrink-0" fill="none" aria-hidden="true"><use href="#i-bolt"></use></svg>
-                <div class="flex-1">
-                    <p id="demoBadgeTitle" class="text-[11px] font-extrabold tracking-tight text-ember-gradient">ДЕМО-РЕЖИМ · БЭКЕНД НЕДОСТУПЕН</p>
-                    <p id="demoBadgeSub" class="text-[10px] text-[#94A3B8] font-medium leading-tight mt-0.5">Симулированный поток лотов — бэкенд не подключен</p>
-                </div>
-                <span class="relative flex w-2.5 h-2.5">
-                    <span class="absolute inline-flex h-full w-full rounded-full bg-[#FF8A00] opacity-60 live-ping"></span>
-                    <span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#FF8A00] live-dot"></span>
-                </span>
-            </div>
-        </div>
 
         <!-- ============================================================
              SCREEN 1 — SNIPER (Live feed)
@@ -619,7 +615,7 @@
                 </div>
                 <div class="px-2.5 py-1.5 rounded-lg bg-[#0B0E17]/65 border border-white/[0.05]">
                     <p class="text-[9px] text-[#475569] uppercase font-bold tracking-widest">TON / USD</p>
-                    <p id="tonUsdRate" class="num text-xs font-extrabold text-[#00F0FF]">$1.24</p>
+                    <p id="tonUsdRate" class="num text-xs font-extrabold text-[#00F0FF]">—</p>
                 </div>
             </div>
 
@@ -999,7 +995,7 @@
            1. GLOBAL CONFIG & GIFT PRESETS
            ============================================================ */
 
-        let TON_USD_RATE = 1.24;            // 1 TON = $1.24 (live dynamic)
+        let TON_USD_RATE = null;
         const GETGEMS_FEE = 0.05;           // 5% marketplace fee (Getgems, default)
         const PORTALS_FEE = 0.02;           // 2% marketplace fee (Portals)
         const TON_GAS = 0.08;               // TON blockchain fee
@@ -1013,11 +1009,9 @@
             if (!source) return GETGEMS_FEE;
             return MARKET_FEES[String(source).toLowerCase()] ?? GETGEMS_FEE;
         }
-        const SNIPER_THRESHOLD = 15;        // >= 15% -> Snipe Alert
         const HOT_THRESHOLD = 30;           // >= 30% -> Hot Liquidation
         const FREE_ALERT_LIMIT = 1;         // max active alerts for FREE
         const FREE_PUSH_DELAY_SEC = 45;     // FREE push delay (informational)
-        const DEMO_FEED_INTERVAL_MS = 7000; // new demo lot every 7 seconds
         const FEED_CAP = 40;
         const BOT_USERNAME = 'GiftTracker_App';  // для поддержки и настроек уведомлений
         const BOT_URL = 'https://t.me/' + BOT_USERNAME;
@@ -1161,7 +1155,7 @@
            ============================================================ */
 
         const state = {
-            demo: !isTelegramEnv,          // true when opened outside Telegram or backend unreachable
+            demo: !isTelegramEnv,          // локальные настройки только вне Telegram
             banned: false,                 // 403 от API: единственный экран бана, демо отключено
             user: { is_pro: false, username: null },
             lang: (function () {
@@ -1191,12 +1185,10 @@
             calcPicker: { mode: 'gift', gift: null, query: '' },
             alertGift: GIFTS[0],
             selectedPlan: 'pro_month',
-            demoFloors: {},                // mock random-walk state
             knownFeedUrls: new Set(),
             realPollFeed: null,
             realPollFloors: null,
-            demoTimer: null,
-            demoRetryTimer: null,      // автовосстановление: пробуем живой бэкенд из демо
+            reconnect: null,
         };
 
         /* ============================================================
@@ -1212,7 +1204,7 @@
         }
 
         function fmtUsd(tonValue) {
-            return '$' + (tonValue * TON_USD_RATE).toFixed(2);
+            return TON_USD_RATE ? '$' + (tonValue * TON_USD_RATE).toFixed(2) : '—';
         }
 
         function netProfit(floorPrice, dealPrice, sourceOrFee) {
@@ -1240,14 +1232,6 @@
             return Math.floor(h / 24) + ' д назад';
         }
 
-        function randBetween(min, max) {
-            return min + Math.random() * (max - min);
-        }
-
-        function randomLotNumber() {
-            return '#' + (1000 + Math.floor(Math.random() * 9000));
-        }
-
         function esc(str) {
             return String(str)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -1272,12 +1256,6 @@
         );
 
         // Живые диплинки на Getgems/Tonkeeper (форматы проверены HTTP 200).
-        function getgemsCollectionUrl(gift) {
-            if (gift.address) return 'https://getgems.io/collection/' + gift.address;
-            return 'https://getgems.io/search?text=' + encodeURIComponent(gift.name);
-        }
-
-        // Картинка КОНКРЕТНОЙ модели (узор/фон именно этого NFT).
         function fragmentModelImage(gift, modelNumber) {
             return 'https://nft.fragment.com/gift/' + gift.fragmentSlug + '-' + modelNumber + '.webp';
         }
@@ -1298,6 +1276,7 @@
                 'nav.profile': 'Профиль',
                 'banned.title': 'Доступ заблокирован',
                 'banned.noReason': 'Причина не указана',
+                'market.stale': 'Не удалось обновить флоры. Показаны последние полученные цены.',
                 'filters.all_sources': 'Все источники',
                 'filters.kind.sale': 'Продажа',
                 'filters.kind.auction': 'Аукцион',
@@ -1332,7 +1311,7 @@
                 'alerts.create': 'Создать алерт',
                 'alerts.saveChanges': 'Сохранить изменения',
                 'alerts.cancelEdit': 'Отменить редактирование',
-                'alerts.freeLimitNote': 'FREE-лимит: 1 активный алерт. Перейди на PRO для безлимита.',
+                'alerts.freeLimitNote': 'Лимит FREE достигнут. Остальные алерты сохраняются и возобновятся с PRO.',
                 'alerts.myAlerts': 'Мои алерты',
                 'alerts.emptyTitle': 'Алертов пока нет',
                 'alerts.emptySub': 'Создай первый триггер выше —<br>и бот пришлет пуш, когда появится лот.',
@@ -1419,6 +1398,7 @@
                 'nav.profile': 'Profile',
                 'banned.title': 'Access blocked',
                 'banned.noReason': 'No reason provided',
+                'market.stale': 'Floor update failed. Prices are from the last successful update.',
                 'filters.all_sources': 'All sources',
                 'filters.kind.sale': 'Sale',
                 'filters.kind.auction': 'Auction',
@@ -1453,7 +1433,7 @@
                 'alerts.create': 'Create alert',
                 'alerts.saveChanges': 'Save changes',
                 'alerts.cancelEdit': 'Cancel editing',
-                'alerts.freeLimitNote': 'FREE limit: 1 active alert. Upgrade to PRO for unlimited.',
+                'alerts.freeLimitNote': 'FREE limit reached. Extra alerts are saved and resume with PRO.',
                 'alerts.myAlerts': 'My alerts',
                 'alerts.emptyTitle': 'No alerts yet',
                 'alerts.emptySub': 'Create your first trigger above —<br>the bot will push when a matching lot appears.',
@@ -1853,6 +1833,8 @@
                 headers['X-Init-Data'] = tg.initData;
             }
             const res = await fetch(path, {
+                signal: !opts.method && typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+                    ? AbortSignal.timeout(20000) : undefined,
                 method: opts.method || 'GET',
                 headers: headers,
                 body: opts.body ? JSON.stringify(opts.body) : undefined,
@@ -1861,7 +1843,7 @@
                 let detail = '';
                 try { const j = await res.json(); detail = j.detail || ''; } catch (e) { /* noop */ }
                 // status нужен вызывающему коду: 403 = бан (отдельный экран),
-                // остальное — сеть/бэкенд (демо-фоллбек).
+                // остальное — проблемы подключения или запроса.
                 const err = new Error(detail || ('HTTP ' + res.status));
                 err.status = res.status;
                 throw err;
@@ -1870,31 +1852,9 @@
         }
 
         /* ============================================================
-           7. DEMO ENGINE (fully autonomous mock market)
+           7. MARKET DATA
            ============================================================ */
 
-        function initDemoFloors() {
-            GIFTS.forEach(g => {
-                const drift = randBetween(-0.12, 0.12);
-                state.demoFloors[g.name] = {
-                    floor: +(g.baseFloor * (1 + drift)).toFixed(2),
-                    change24h: +(drift * 100).toFixed(1),
-                    liquidity: pickLiquidity(g.id),
-                };
-            });
-            syncFloorsFromDemo();
-        }
-
-        function pickLiquidity(seed) {
-            let h = 0;
-            for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
-            const v = h % 10;
-            if (v >= 6) return { label: 'HIGH', cls: 'text-[#00E676]' };
-            if (v >= 3) return { label: 'MED', cls: 'text-[#FF8A00]' };
-            return { label: 'LOW', cls: 'text-[#475569]' };
-        }
-
-        // Бэкенд отдает liquidity как {label, value} — добавляем CSS-класс.
         function liquidityStyle(liquidity) {
             const value = String((liquidity && (liquidity.value || liquidity.label)) || '').toLowerCase();
             if (value === 'high') return { label: 'HIGH', cls: 'text-[#00E676]' };
@@ -1903,105 +1863,17 @@
             return { label: '—', cls: 'text-[#475569]' };
         }
 
-        function syncFloorsFromDemo() {
-            GIFTS.forEach(g => {
-                const d = state.demoFloors[g.name];
-                state.floors[g.name] = {
-                    floor: d.floor,
-                    change24h: d.change24h,
-                    liquidity: d.liquidity,
-                };
-            });
-        }
-
-        function demoDriftFloors() {
-            GIFTS.forEach(g => {
-                const d = state.demoFloors[g.name];
-                const move = randBetween(-0.008, 0.008);
-                let floor = d.floor * (1 + move);
-                // keep the walk within ±25% of the preset base floor
-                const lo = g.baseFloor * 0.75, hi = g.baseFloor * 1.25;
-                floor = Math.min(hi, Math.max(lo, floor));
-                d.floor = +floor.toFixed(2);
-                d.change24h = +Math.max(-35, Math.min(35, d.change24h + move * 100)).toFixed(1);
-            });
-            syncFloorsFromDemo();
-        }
-
-        function makeDemoSignal(gift, ageSec) {
-            const floor = state.demoFloors[gift.name].floor;
-            const discount = +randBetween(SNIPER_THRESHOLD + 1, 43).toFixed(1);
-            const deal = +(floor * (1 - discount / 100)).toFixed(2);
-            const net = +netProfit(floor, deal).toFixed(2);
-            // Каждый лот — конкретная модель: свой номер -> свой узор и фон.
-            const modelNumber = 1 + Math.floor(Math.random() * (gift.supply || 2024));
-            const ts = Date.now() - ageSec * 1000;
-            return {
-                gift_name: gift.name,
-                lot_number: '#' + modelNumber,
-                floor_price: +floor.toFixed(1),
-                deal_price: deal,
-                discount_pct: discount,
-                net_profit_ton: net,
-                image_url: fragmentModelImage(gift, modelNumber),
-                model_number: modelNumber,
-                item_address: null,
-                source: 'getgems',
-                marketplace_url: getgemsCollectionUrl(gift),
-                created_at: new Date(ts).toISOString(),
-                _ts: ts,
-                _key: gift.id + '/' + modelNumber + '/' + ts,
-            };
-        }
-
-        function seedDemoFeed() {
-            const ages = [2, 38, 95, 260, 640, 1500];
-            ages.forEach(age => {
-                const gift = GIFTS[Math.floor(Math.random() * GIFTS.length)];
-                state.feed.push(makeDemoSignal(gift, age));
-            });
-            state.feed.sort((a, b) => b._ts - a._ts);
-            state.feed.forEach(s => state.knownFeedUrls.add(s._key));
-        }
-
-        function demoTick() {
-            demoDriftFloors();
-            const roll = Math.random();
-            const count = roll > 0.85 ? 2 : (roll > 0.3 ? 1 : 0);
-            const fresh = [];
-            for (let i = 0; i < count; i++) {
-                const gift = GIFTS[Math.floor(Math.random() * GIFTS.length)];
-                const sig = makeDemoSignal(gift, 0);
-                if (state.knownFeedUrls.has(sig._key)) continue;
-                state.knownFeedUrls.add(sig._key);
-                fresh.push(sig);
-                state.feed.unshift(sig);
-            }
-            if (state.feed.length > FEED_CAP) state.feed.length = FEED_CAP;
-
-            renderFeed(new Set(fresh.map(s => s._key)));
-            renderFloors();
-            updateSniperStats();
-            $('#feedUpdated').textContent = 'только что';
-
-            if (fresh.length > 0) {
-                const best = fresh[0];
-                toast('Новый лот: ' + best.gift_name +
-                      ' −' + best.discount_pct + '% (+' + fmtTon(best.net_profit_ton) + ' TON)');
-            }
-        }
-
-        // Забаненный аккаунт: единственная статичная страница без действий.
-        // Никакого Demo Mode, ленты и кнопок — оверлей перекрывает все 100% экрана.
         function showBannedScreen(serverDetail) {
             if (state.banned) return;
             state.banned = true;
 
             // Останавливаем все фоновые циклы: за оверлеем ничего не должно жить.
-            ['realPollFeed', 'realPollFloors', 'demoTimer', 'demoRetryTimer'].forEach(key => {
+            $('#marketStatus').hidden = true;
+            clearTimeout(state.reconnect);
+            ['realPollFeed', 'realPollFloors'].forEach(key => {
                 if (state[key]) { clearInterval(state[key]); state[key] = null; }
             });
-            ['#app', 'nav', '#toasts', '#demoBadge'].forEach(sel => {
+            ['#app', 'nav', '#toasts'].forEach(sel => {
                 const el = $(sel);
                 if (el) el.classList.add('hidden');
             });
@@ -2026,67 +1898,6 @@
                     '<p class="mt-6 text-[10px] font-bold tracking-widest text-[#475569]">HTTP 403 · BANNED</p>' +
                 '</div>';
             document.body.appendChild(overlay);
-        }
-
-        function enterDemoMode(offline) {
-            // Забаненным демо не показывается никогда.
-            if (state.banned) return;
-            state.demo = true;
-            state.user = {
-                is_pro: false,
-                username: null,
-                min_discount: (function () {
-                    try { return Number(localStorage.getItem('gt_demo_min_discount') || 0); } catch (e) { return 0; }
-                })(),
-            };
-
-            $('#demoBadge').classList.remove('hidden');
-            initDemoFloors();
-            seedDemoFeed();
-
-            loadDemoAlerts();
-            renderAll();
-            updateSniperStats();
-            $('#feedUpdated').textContent = 'только что';
-
-            state.demoTimer = setInterval(demoTick, DEMO_FEED_INTERVAL_MS);
-
-            // Автовосстановление: если терминал стартовал в демо (бэкенд лежал
-            // в момент открытия), раз в 30с пробуем живой бэкенд и сами
-            // переключаемся на реальную ленту — перезакрывать приложение не надо.
-            if (offline) {
-                state.demoRetryTimer = setInterval(async () => {
-                    try {
-                        if (isTelegramEnv) {
-                            await loadRealData();
-                            startRealPolling();
-                        } else {
-                            const ok = await tryBackendDemo();
-                            if (!ok) return;
-                        }
-                        exitDemoMode();
-                        toast('Бэкенд вернулся — переключаюсь на живую ленту');
-                    } catch (e) {
-                        // Вышли из демо прямо в бан — демо немедленно гасим.
-                        if (e && e.status === 403) { exitDemoMode(); showBannedScreen(e.message); }
-                        /* иначе бэкенд всё еще недоступен */
-                    }
-                }, 30000);
-            }
-
-            if (offline) {
-                toast('Бэкенд недоступен — включен автономный Demo Mode');
-            } else {
-                toast('Demo Mode активирован — поток лотов симулируется');
-            }
-        }
-
-        function exitDemoMode() {
-            state.demo = false;
-            if (state.demoTimer) { clearInterval(state.demoTimer); state.demoTimer = null; }
-            if (state.demoRetryTimer) { clearInterval(state.demoRetryTimer); state.demoRetryTimer = null; }
-            const badge = $('#demoBadge');
-            if (badge) badge.classList.add('hidden');
         }
 
         /* ============================================================
@@ -2354,7 +2165,7 @@
         function applyFeedList(rawList, animate) {
             const normalize = isTelegramEnv ? normalizeSignal : normalizeBackendSignal;
             // Исключаем старые неподтверждённые скидки также из статистики.
-            const items = (rawList || []).map(normalize).filter(hasModelFloorAnchor).sort((a, b) => b._ts - a._ts);
+            const items = (rawList || []).map(normalize).filter(hasModelFloorAnchor).filter(isCurrentLot).sort((a, b) => b._ts - a._ts);
             const fresh = new Set();
             items.forEach(sig => {
                 if (!state.knownFeedUrls.has(sig._key)) {
@@ -2367,18 +2178,30 @@
             updateSniperStats();
         }
 
+        let feedRequest = 0;
         async function refreshFeed() {
+            if (!state.realPollFeed) return;
+            const request = ++feedRequest;
             try {
-                applyFeedList(await fetchFeedList(), true);
+                const rows = await fetchFeedList();
+                if (request !== feedRequest) return;
+                applyFeedList(rows, true);
                 $('#feedUpdated').textContent = 'live · ' + new Date().toLocaleTimeString();
             } catch (e) {
                 // Бан может прилететь посреди сессии — сразу экран блокировки.
                 if (e && e.status === 403) { showBannedScreen(e.message); return; }
-                /* временная сеть — оставляем прошлую ленту */
+                if (request !== feedRequest) return;
+                applyFeedList([], false);
+                $('#feedUpdated').textContent = state.lang === 'en' ? 'Feed offline' : 'Лента недоступна';
             }
         }
 
+        function isCurrentLot(sig) {
+            return !sig.is_auction || sig.auction_end_ts == null || Number(sig.auction_end_ts) * 1000 > Date.now();
+        }
+
         function feedMatchesFilter(sig) {
+            if (!isCurrentLot(sig)) return false;
             const source = sig.source || 'getgems';
             // Тип лота: та же проверка, что и в SQL бэкенда, — для офлайн-демо.
             if (state.kindFilter === 'sale' && sig.is_auction) return false;
@@ -2519,7 +2342,9 @@
                     ? '<span class="ember-gradient text-[#0B0E17] text-[10px] font-extrabold uppercase tracking-widest px-2.5 py-1 rounded-md inline-flex items-center gap-1">' + iconSvg('i-flame', 'w-3 h-3') + 'Hot Liquidation −' + fmtTon(sig.discount_pct, 1) + '%</span>'
                     : '<span class="bg-[#00E676]/15 text-[#00E676] border border-[#00E676]/30 text-[10px] font-extrabold uppercase tracking-widest px-2.5 py-1 rounded-md inline-flex items-center gap-1">' + iconSvg('i-bolt', 'w-3 h-3') + '−' + fmtTon(sig.discount_pct, 1) + '% ' + belowLabel + '</span>');
             // Таймер аукциона рядом с бейджем: «до конца 17 ч 03 мин».
-            const auctionTimer = isAuction && sig.auction_end_ts ? auctionTimeLeft(sig.auction_end_ts) : null;
+            const timer = isAuction && sig.auction_end_ts
+                ? 'data-end="' + Number(sig.auction_end_ts) + '"'
+                : 'data-ts="' + sig._ts + '"';
 
             const lotViewerBtn = !lotViewerUrl ? '' :
                 (state.user.is_pro
@@ -2534,7 +2359,8 @@
             '<article data-url="' + esc(sig.marketplace_url) + '" class="deal-card ' + (animate ? 'deal-enter ' : '') + 'relative rounded-2xl bg-[#131926]/75 backdrop-blur-xl border border-white/[0.08] p-4' + (isHot ? ' ring-1 ring-[#FF8A00]/25' : '') + '">' +
                 '<div class="flex items-start justify-between mb-3">' +
                     badge +
-                    '<span class="time-ago text-[10px] font-medium text-[#475569]" data-ts="' + sig._ts + '">' + (auctionTimer ? esc(auctionTimer) : timeAgo(sig._ts)) + '</span>' +
+                    '<span class="time-ago text-[10px] font-medium text-[#475569]" ' + timer + '>' +
+                    (isAuction && sig.auction_end_ts ? esc(auctionTimeLeft(sig.auction_end_ts)) : timeAgo(sig._ts)) + '</span>' +
                 '</div>' +
 
                 '<div class="flex items-center gap-3.5 mb-3">' +
@@ -2574,7 +2400,7 @@
                 // Пояснение без лишней строки: в заголовке сразу видно, что
                 // net уже за вычетом комиссии маркета и газа сети.
                 '<div class="flex items-center justify-between mb-3 px-1">' +
-                    '<p class="text-[10px] text-[#475569] uppercase font-bold tracking-widest">' + (isModelFloor ? 'Est. profit after ' : 'Profit after ') + (getMarketFee(sig.source) * 100).toFixed(0) + '% fee + gas</p>' +
+                    '<p class="text-[10px] text-[#475569] uppercase font-bold tracking-widest">' + (isModelFloor ? 'Est. profit after ' : 'Profit after ') + (getMarketFee(rawBasis === 'mrkt_bid' ? 'mrkt' : sig.source) * 100).toFixed(0) + '% fee + gas</p>' +
                     '<p class="num text-sm font-extrabold text-[#00E676]">+' + fmtTon(sig.net_profit_ton) + ' TON' +
                       ' <span class="text-[#94A3B8] font-bold">(' + fmtUsd(sig.net_profit_ton) + ')</span></p>' +
                 '</div>' +
@@ -2660,13 +2486,23 @@
             $('#statBest').textContent = best > 0 ? '−' + fmtTon(best, 1) + '%' : '—%';
         }
 
-        /* Live "time ago" refresher */
-        setInterval(() => {
+        function refreshCardTimes() {
+            const remaining = state.feed.filter(isCurrentLot);
+            if (remaining.length !== state.feed.length) {
+                state.feed = remaining;
+                renderFeed();
+                updateSniperStats();
+            }
             $$('.time-ago').forEach(el => {
-                const ts = parseInt(el.getAttribute('data-ts'), 10);
-                if (!isNaN(ts)) el.textContent = timeAgo(ts);
+                el.textContent = el.dataset.end
+                    ? auctionTimeLeft(el.dataset.end)
+                    : timeAgo(Number(el.dataset.ts));
             });
-        }, 3000);
+        }
+        setInterval(refreshCardTimes, 1000);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) refreshCardTimes();
+        });
 
         /* ============================================================
            9. RENDER — FLOORS MATRIX & FLIP CALCULATOR
@@ -2708,7 +2544,7 @@
                 return;
             }
             grid.innerHTML = visible.map(g => {
-                const f = state.floors[g.name] || { floor: g.baseFloor, change24h: null, liquidity: pickLiquidity(g.id) };
+                const f = state.floors[g.name] || { floor: g.baseFloor, change24h: null, liquidity: liquidityStyle(null) };
                 // Датасет отдает только текущий флор: пока истории меньше суток,
                 // честного изменения за 24ч нет — рисуем прочерк, а не «0.0%».
                 const changeValue = (f.change24h === null || f.change24h === undefined)
@@ -2796,8 +2632,7 @@
             if (info && Number.isFinite(Number(info.floor)) && Number(info.floor) > 0) {
                 return Number(info.floor);
             }
-            const base = Number(state.calcGift.baseFloor);
-            return Number.isFinite(base) && base > 0 ? base : null;
+            return null;
         }
 
         function renderCalcChips() {
@@ -3116,18 +2951,18 @@
         }
 
         function alertsLimit() {
-            return state.user.is_pro ? Infinity : FREE_ALERT_LIMIT;
+            return state.user.is_pro ? Infinity : (state.user.free_alerts_limit ?? FREE_ALERT_LIMIT);
         }
 
         function renderAlerts() {
             const list = $('#alertsList');
             const limit = alertsLimit();
-            const limitLabel = state.user.is_pro ? String(state.alerts.length) + ' / ∞' : state.alerts.length + ' / ' + FREE_ALERT_LIMIT;
+            const limitLabel = state.user.is_pro ? String(state.alerts.length) + ' / ∞' : state.alerts.length + ' / ' + limit;
 
             $('#alertsCounter').textContent = limitLabel;
             $('#alertsEmpty').classList.toggle('hidden', state.alerts.length > 0);
             $('#freeBanner').classList.toggle('hidden', !!state.user.is_pro);
-            $('#alertLimitNote').classList.toggle('hidden', !(limit === FREE_ALERT_LIMIT && state.alerts.length >= FREE_ALERT_LIMIT));
+            $('#alertLimitNote').classList.toggle('hidden', !(Number.isFinite(limit) && state.alerts.length >= limit));
 
             list.innerHTML = state.alerts.map(a => {
                 const g = GIFT_BY_NAME[a.gift_name] || { image: FALLBACK_IMAGE, name: a.gift_name };
@@ -3287,6 +3122,8 @@
             try {
                 await api('/api/alerts/' + id, { method: 'DELETE' });
                 state.alerts = state.alerts.filter(a => String(a.id) !== String(id));
+                // После удаления у FREE может включиться следующий сохранённый алерт.
+                if (!state.user.is_pro) state.alerts = await api('/api/alerts').catch(() => state.alerts);
                 renderAlerts();
                 haptic('light');
                 toast(t('alerts.deleted'));
@@ -3405,6 +3242,7 @@
                 tg.openInvoice(resp.invoice_link, (status) => {
                     if (status === 'paid') {
                         state.user.is_pro = true;
+                        api('/api/alerts').then(rows => { state.alerts = rows; renderAlerts(); }).catch(() => {});
                         renderVip();
                         renderAlerts();
                         updateUserChip();
@@ -3495,42 +3333,49 @@
 
         async function loadRealData() {
             const [me, floors, feed, alerts] = await Promise.all([
-                api('/api/user/me'),
-                api('/api/gifts/floors'),
-                api('/api/gifts/feed').catch(() => []),
-                api('/api/alerts').catch(() => []),
+                isTelegramEnv ? api('/api/user/me') : state.user,
+                api(isTelegramEnv ? '/api/gifts/floors' : '/api/demo/floors'),
+                fetchFeedList(),
+                isTelegramEnv ? api('/api/alerts') : [],
             ]);
-
+            installFloors(floors);
             state.user = me;
-            state.floors = {};
-            floors.forEach(f => {
-                state.floors[f.name] = { floor: f.floor, change24h: f.change_24h, liquidity: liquidityStyle(f.liquidity), marketFloors: f.market_floors || {}, mrktBid: Number(f.mrkt_bid) || null, offerUrls: f.offer_urls || null };
-            });
-            applyCatalog(floors);
-            // Лента приходит уже отфильтрованной бэкендом (q / min_price / max_price).
-            applyFeedList(feed || [], false);
-            state.alerts = alerts || [];
-
-            updateUserChip();
+            if (isTelegramEnv) state.alerts = alerts;
+            else loadDemoAlerts();
+            applyFeedList(feed, false);
+            applyLanguage();
             renderAll();
-            updateSniperStats();
             $('#feedUpdated').textContent = 'live';
+        }
+
+        function installFloors(floors) {
+            if (!Array.isArray(floors) || !floors.length) throw new Error('No floors');
+            const next = {};
+            floors.forEach(f => {
+                next[f.name] = {
+                    floor: f.floor, change24h: f.change_24h, liquidity: liquidityStyle(f.liquidity),
+                    marketFloors: f.market_floors || {}, mrktBid: Number(f.mrkt_bid) || null,
+                    offerUrls: f.offer_urls || null,
+                };
+            });
+            state.floors = next;
+            applyCatalog(floors);
         }
 
         function startRealPolling() {
             state.realPollFeed = setInterval(refreshFeed, 10000);
-
             state.realPollFloors = setInterval(async () => {
                 try {
-                    const floors = await api('/api/gifts/floors');
-                    state.floors = {};
-                    floors.forEach(f => {
-                        state.floors[f.name] = { floor: f.floor, change24h: f.change_24h, liquidity: liquidityStyle(f.liquidity), marketFloors: f.market_floors || {}, mrktBid: Number(f.mrkt_bid) || null, offerUrls: f.offer_urls || null };
-                    });
-                    applyCatalog(floors);
+                    installFloors(await api(isTelegramEnv ? '/api/gifts/floors' : '/api/demo/floors'));
+                    renderSourceFilters();
                     renderFloors();
                     refreshCalcFloor();
-                } catch (e) { /* keep old floors */ }
+                } catch (e) {
+                    if (e && e.status === 403) { showBannedScreen(e.message); return; }
+                    $('#marketWarning').hidden = false;
+                    return;
+                }
+                $('#marketWarning').hidden = true;
             }, 30000);
         }
 
@@ -3757,69 +3602,6 @@
             };
         }
 
-        async function tryBackendDemo() {
-            try {
-                const [floors, feed] = await Promise.all([
-                    api('/api/demo/floors'),
-                    api('/api/demo/feed?count=40').catch(() => []),
-                ]);
-                if (!Array.isArray(floors) || floors.length === 0) return false;
-
-                if (state.demoTimer) { clearInterval(state.demoTimer); state.demoTimer = null; }
-
-                // Реальные флоры и каталог: тот же источник, что у снайпера.
-                state.floors = {};
-                floors.forEach(f => {
-                    state.floors[f.name] = {
-                        floor: f.floor,
-                        change24h: f.change_24h,
-                        liquidity: liquidityStyle(f.liquidity),
-                    };
-                });
-                applyCatalog(floors);
-
-                // Лента — только реальные сделки из базы (может быть пустой:
-                // пустая лента честнее выдуманных «выгодных» лотов).
-                applyFeedList(feed || [], false);
-
-                renderFeed();
-                renderFloors();
-                renderCalcChips();
-                renderAlertGiftChips();
-                renderQuickRanges();
-                updateSniperStats();
-                $('#feedUpdated').textContent = 'live · backend';
-
-                const badgeTitle = $('#demoBadgeTitle');
-                const badgeSub = $('#demoBadgeSub');
-                if (badgeTitle) badgeTitle.textContent = 'LIVE FEED · BACKEND';
-                if (badgeSub) badgeSub.textContent = 'Только реальные сделки · источник: Getgems';
-
-                state.realPollFeed = setInterval(refreshFeed, 10000);
-
-                state.realPollFloors = setInterval(async () => {
-                    try {
-                        const latest = await api('/api/demo/floors');
-                        state.floors = {};
-                        latest.forEach(f => {
-                            state.floors[f.name] = {
-                                floor: f.floor,
-                                change24h: f.change_24h,
-                                liquidity: liquidityStyle(f.liquidity),
-                            };
-                        });
-                        applyCatalog(latest);
-                        renderFloors();
-                        refreshCalcFloor();
-                    } catch (e) { /* keep old floors */ }
-                }, 30000);
-
-                return true;
-            } catch (err) {
-                return false;
-            }
-        }
-
         async function updateTonUsdRate() {
             try {
                 const ep = (isTelegramEnv && tg && tg.initData) ? '/api/gifts/rates' : '/api/demo/rates';
@@ -3830,40 +3612,41 @@
                     if (el) el.textContent = '$' + TON_USD_RATE.toFixed(2);
                 }
             } catch (e) {
-                // fallback remains
+                // Курс ещё неизвестен.
             }
         }
 
-        async function boot() {
-            updateTonUsdRate();
-            wireStaticEvents();
-            applyLanguage();
-
-            if (!isTelegramEnv) {
-                // Сначала реальный бэкенд (реальные флоры и сделки); автономный
-                // Demo Mode — только если бэкенд недоступен.
-                const upgraded = await tryBackendDemo();
-                if (upgraded) {
-                    toast('Поток лотов подключен к бэкенду терминала');
-                    return;
-                }
-                enterDemoMode(true);
-                return;
-            }
-
+        let connecting = false;
+        async function connectMarket() {
+            if (connecting || state.banned || state.realPollFeed) return;
+            connecting = true;
+            clearTimeout(state.reconnect);
+            const en = state.lang === 'en';
+            $('#marketRetry').hidden = true;
+            $('#marketStatusText').textContent = en ? 'Connecting to the market…' : 'Подключение к рынку…';
             try {
                 await loadRealData();
                 startRealPolling();
-                toast('Терминал подключен к живому рынку');
+                $('#marketStatus').hidden = true;
             } catch (err) {
-                // 403 = аккаунт забанен: одна статичная страница, без демо и действий.
-                if (err && err.status === 403) {
-                    showBannedScreen(err.message);
-                    return;
-                }
-                // Opened in Telegram, but the backend is unreachable -> autonomous demo
-                enterDemoMode(true);
+                if (err && err.status === 403) { showBannedScreen(err.message); return; }
+                $('#marketStatusText').textContent = en
+                    ? 'Market data unavailable. Retrying in 10 seconds.'
+                    : 'Рыночные данные недоступны. Повторим подключение через 10 секунд.';
+                $('#marketRetry').textContent = en ? 'Retry now' : 'Повторить сейчас';
+                $('#marketRetry').hidden = false;
+                state.reconnect = setTimeout(connectMarket, 10000);
+            } finally {
+                connecting = false;
             }
+        }
+
+        function boot() {
+            updateTonUsdRate();
+            wireStaticEvents();
+            $('#marketRetry').addEventListener('click', connectMarket);
+            window.addEventListener('online', connectMarket);
+            connectMarket();
         }
 
         boot();

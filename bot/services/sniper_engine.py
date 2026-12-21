@@ -22,9 +22,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from bot.config import Settings
-from bot.database import Database
+from bot.database import Database, active_alert_condition
 from bot.models import Alert, SnipeSignal, User
-from bot.services.market_api import Lot, MarketAPI, confirmed_model_floor
+from bot.services.market_api import Lot, MarketAPI, collection_floor, confirmed_model_floor
 from bot.services.notifier import Notifier
 
 logger = logging.getLogger(__name__)
@@ -232,6 +232,7 @@ class SniperEngine:
         self.on_scan = on_scan
         # L1-кэш дедупликации: один и тот же лот не ходит в БД повторно.
         self._seen: OrderedDict[str, None] = OrderedDict()
+        self._seen_revision = 0
         # Периодическая перепроверка ленты (мёртвые сделки удаляются сами).
         self._last_feed_verify: float = 0.0
         # Ротационный курсор батчей перепроверки по источникам: окно
@@ -363,21 +364,19 @@ class SniperEngine:
                 skipped_long_auction += 1
                 continue
 
+            if signal.is_auction and signal.auction_end_ts and signal.auction_end_ts <= time.time():
+                continue
+            if self._already_seen(lot.marketplace_url):
+                continue
+
             # Проверяем только выгодные кандидаты. При сбое не занимаем URL
             # в дедупликации, иначе реальный лот пропадёт до конца срока хранения.
             if lot.source == "getgems" and not lot.is_auction and lot.getgems_sale_address is not None:
-                if lot.marketplace_url in self._seen:
-                    continue
                 price = await self.market.getgems_fixed_price(
                     lot.getgems_sale_address, lot.item_address or ""
                 )
                 if not price or round(price, 2) != lot.price:
                     continue
-
-            # Дедупликация — после оценки: лот, который сейчас дороже флора,
-            # позже может стать выгодным, и его нельзя «сжигать» отметкой.
-            if not await self._claim_lot(lot.marketplace_url):
-                continue
 
             # Аукцион пушим только после подтверждения, что торги идут:
             # иначе в чат уходит алерт по лоту, который перепроверка через
@@ -406,6 +405,9 @@ class SniperEngine:
                     continue
                 notify = verdict == "live" and bool(self.settings.PORTALS_LADDER_PUSH)
 
+            # Закрытый лот не резервирует URL для следующего выставления.
+            if not await self._claim_lot(lot.marketplace_url):
+                continue
             await self._persist_and_dispatch(signal, notify=notify)
             persisted += 1
             if signal.discount_pct >= self.settings.SNIPER_THRESHOLD_PCT:
@@ -505,7 +507,7 @@ class SniperEngine:
             if item is None:
                 continue
             if str(item.get("status") or "") != "listed":
-                await self.db.delete_snipe_signal(signal.id)
+                await self._remove_closed(signal)
                 removed += 1
                 continue
             try:
@@ -547,7 +549,10 @@ class SniperEngine:
                     end_ts = float(signal.auction_end_ts)
                 except (TypeError, ValueError):
                     continue
-                if end_ts <= time.time() or is_long_auction_junk(signal, self.settings):
+                if end_ts <= time.time():
+                    await self._remove_closed(signal)
+                    removed += 1
+                elif is_long_auction_junk(signal, self.settings):
                     await self.db.delete_snipe_signal(signal.id)
                     removed += 1
         # Фрагментовые лоты сверяются со страницей самого лота (сетка
@@ -563,7 +568,7 @@ class SniperEngine:
             except Exception:  # noqa: BLE001 — сбой проверки = ничего не удаляем
                 continue
             if page_state == "sold":
-                await self.db.delete_snipe_signal(signal.id)
+                await self._remove_closed(signal)
                 removed += 1
                 continue
             if signal.is_auction:
@@ -574,7 +579,7 @@ class SniperEngine:
                 # трогаем: транзиентный сбой Fragment не должен стирать
                 # реальную сделку (628 HTTP 500 от fragment.com за неделю).
                 if page_state == "forsale":
-                    await self.db.delete_snipe_signal(signal.id)
+                    await self._remove_closed(signal)
                     removed += 1
                     continue
                 if page_state != "auction":
@@ -601,7 +606,7 @@ class SniperEngine:
             # (None — сеть/неоднозначная разметка, наугад не удаляем):
             # сверяем цену напрямую — карточка обновляется или удаляется.
             if page_state == "auction":
-                await self.db.delete_snipe_signal(signal.id)
+                await self._remove_closed(signal)
                 removed += 1
                 continue
             live_price = await self.market.fetch_fragment_item_price(
@@ -628,12 +633,12 @@ class SniperEngine:
             sale = item.get("sale") or {}
             if not sale:
                 # продан/снят с продажи (аукцион закрылся без ставок — тоже сюда).
-                await self.db.delete_snipe_signal(signal.id)
+                await self._remove_closed(signal)
                 removed += 1
                 continue
             if not signal.is_auction and str(sale.get("type") or "") == "AuctionSale":
-                # фикс-цена сконвертирована в аукцион: сделка умерла.
-                await self.db.delete_snipe_signal(signal.id)
+                # При смене типа лота URL остаётся прежним.
+                await self._remove_closed(signal)
                 removed += 1
                 continue
             sale_addr = str(sale.get("address") or "")
@@ -645,7 +650,7 @@ class SniperEngine:
                 # перепроверяет сверка эталона ниже (ставка перебита > эталона
                 # → удаление), здесь их не трогаем.
                 if sale_addr and await self.market.is_auction_sale(sale_addr) is True:
-                    await self.db.delete_snipe_signal(signal.id)
+                    await self._remove_closed(signal)
                     removed += 1
                     continue
                 if sale_addr:
@@ -653,7 +658,7 @@ class SniperEngine:
                     if price is None:
                         continue
                     if price == 0:
-                        await self.db.delete_snipe_signal(signal.id)
+                        await self._remove_closed(signal)
                         removed += 1
                         continue
                     result = await self._apply_live_price(signal, price)
@@ -673,9 +678,17 @@ class SniperEngine:
                 if state is not None:
                     if state.get("accepting_bids") is False:
                         # контракт подтвердил: ставки больше не принимаются.
-                        await self.db.delete_snipe_signal(signal.id)
+                        await self._remove_closed(signal)
                         removed += 1
                         continue
+                    end_ts = state.get("end_time")
+                    if end_ts and end_ts != signal.auction_end_ts:
+                        signal.auction_end_ts = end_ts
+                        if end_ts <= time.time() or is_long_auction_junk(signal, self.settings):
+                            await self._remove_closed(signal)
+                            removed += 1
+                            continue
+                        await self.db.update_auction_end(signal.id, end_ts)
                     try:
                         contract_bid = float(state.get("last_bid_ton") or 0.0)
                     except (TypeError, ValueError):
@@ -725,12 +738,21 @@ class SniperEngine:
                 floors = await self.market.get_floors()
             except Exception:  # noqa: BLE001 — нет флоров, нет сверки, вслепую не удаляем
                 floors = {}
+            bids = {}
+            if any(s.floor_basis == "mrkt_bid" for s in recent):
+                bids = await self.market._mrkt_top_bids()
             for signal in recent:
                 ref = 0.0
                 ref_basis: str | None = None
                 if signal.floor_basis == "collection":
                     info = floors.get(signal.gift_name) or {}
-                    ref = (info.get("market_floors") or {}).get(signal.source)
+                    ref = collection_floor(info)
+                elif signal.floor_basis == "mrkt_bid":
+                    ref = (bids.get(signal.gift_name) or {}).get("price")
+                    if not ref:
+                        await self.db.delete_snipe_signal(signal.id)
+                        removed += 1
+                        continue
                 elif (signal.floor_basis or "").startswith("model:"):
                     stub = Lot(
                         gift_name=signal.gift_name,
@@ -752,41 +774,17 @@ class SniperEngine:
                     ref = float(ref or 0.0)
                 except (TypeError, ValueError):
                     continue
-                if ref > 0 and signal.deal_price > 0 and signal.deal_price >= ref:
+                if ref <= 0 or ref_basis == "mrkt_bid":
+                    continue
+                discount, profit = reprice_pricing(
+                    ref, float(signal.deal_price), source=signal.source,
+                    floor_basis=signal.floor_basis, settings=self.settings,
+                )
+                if discount <= 0 or profit <= 0 or profit < self.settings.FEED_MIN_PROFIT_TON:
                     await self.db.delete_snipe_signal(signal.id)
                     removed += 1
                     continue
-                if ref > 0 and signal.deal_price > 0 and signal.is_auction:
-                    live_discount, live_profit = reprice_pricing(
-                        ref,
-                        float(signal.deal_price),
-                        source=signal.source,
-                        floor_basis=signal.floor_basis,
-                        settings=self.settings,
-                    )
-                    if (
-                        live_discount <= 0
-                        or live_profit < self.settings.FEED_MIN_PROFIT_TON
-                    ):
-                        await self.db.delete_snipe_signal(signal.id)
-                        removed += 1
-                        continue
-                # mrkt_bid-эталон — это чужая ставка покупателя, а не флор
-                # карточки: её не показываем и в зачёркнутый флор не пишем.
-                if ref_basis == "mrkt_bid":
-                    continue
-                try:
-                    stored_floor = round(float(signal.floor_price or 0.0), 2)
-                except (TypeError, ValueError):
-                    continue
-                if ref > 0 and abs(round(ref, 2) - stored_floor) >= 0.005:
-                    discount, profit = reprice_pricing(
-                        ref,
-                        float(signal.deal_price or 0.0),
-                        source=signal.source,
-                        floor_basis=signal.floor_basis,
-                        settings=self.settings,
-                    )
+                if abs(round(ref, 2) - float(signal.floor_price)) >= 0.005:
                     await self.db.update_snipe_signal_pricing(
                         signal.id,
                         deal_price=float(signal.deal_price or 0.0),
@@ -861,11 +859,26 @@ class SniperEngine:
             if reference > 0:
                 return reference, basis
         info = floors.get(lot.gift_name) or {}
-        return float(info.get("floor") or 0.0), "collection"
+        return collection_floor(info), "collection"
+
+    def _already_seen(self, url: str) -> bool:
+        # После ротации SQLite прежний LRU не должен блокировать повторные продажи.
+        if self._seen_revision != self.db.seen_revision:
+            self._seen.clear()
+            self._seen_revision = self.db.seen_revision
+        return url in self._seen
+
+    async def _remove_closed(self, signal: Any) -> None:
+        """Снятый лот освобождает URL. При переоценке активного лота защита остаётся."""
+        if await self.db.delete_snipe_signal(signal.id, release_url=True):
+            self._seen.pop(signal.marketplace_url, None)
+            discard = getattr(self.market, "discard_listing", None)
+            if discard:
+                discard(signal.marketplace_url)
 
     async def _claim_lot(self, url: str) -> bool:
         """Проверяет дедупликацию в L1 и атомарно фиксирует лот в БД."""
-        if url in self._seen:
+        if self._already_seen(url):
             return False
 
         claimed = await self.db.claim_seen_lot(url)
@@ -873,6 +886,7 @@ class SniperEngine:
         # дергать БД, даже если лот был отмечен еще до рестарта.
         self._remember_lot(url)
         return claimed
+
     def _remember_lot(self, url: str) -> None:
         self._seen[url] = None
         # Ограничиваем размер кэша дедупликации.
@@ -931,6 +945,10 @@ class SniperEngine:
                 return "unknown"
             if state.get("accepting_bids") is False:
                 return "dead"
+            if state.get("end_time"):
+                signal.auction_end_ts = state["end_time"]
+                if signal.auction_end_ts <= time.time() or is_long_auction_junk(signal, self.settings):
+                    return "dead"
             try:
                 bid = float(state.get("last_bid_ton") or 0.0)
             except (TypeError, ValueError):
@@ -1210,8 +1228,7 @@ class SniperEngine:
             return start <= hour < end
         return hour >= start or hour < end
 
-    @staticmethod
-    async def _match_alerts(session: Any, signal: Signal) -> list[Alert]:
+    async def _match_alerts(self, session: Any, signal: Signal) -> list[Alert]:
         """Ищет активные алерты, под которые попадает сигнал.
 
         Условия: подарок совпадает, цена лота <= max_price,
@@ -1220,7 +1237,7 @@ class SniperEngine:
         stmt = (
             select(Alert)
             .where(
-                Alert.is_active.is_(True),
+                active_alert_condition(self.settings.FREE_ALERTS_LIMIT),
                 Alert.gift_name == signal.gift_name,
                 Alert.max_price >= signal.deal_price,
                 Alert.min_discount <= signal.discount_pct,

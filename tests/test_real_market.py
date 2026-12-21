@@ -304,18 +304,11 @@ class TestModelReferencePrice:
             source="getgems",
         )
         ref, basis = await market.reference_price(lot, floors)
-        assert ref == 125.0  # Реальный Getgems флор, а не 346.8
+        assert ref == 75.0  # Учитываем весь рынок, включая более низкий общий минимум.
         assert basis == "collection"
 
 
-class TestReferenceFloorSnapshot:
-    """Эталон-снапшот: флор фиксируется на REFERENCE_FLOOR_TTL_SEC.
-
-    Живой флор обновляется каждые минуты и «съедает» каждый андеркат —
-    самый дешёвый лот всегда стоит ровно на флоре. Лаг снапшота ловит
-    новые лоты ниже флора (это и есть сделка снайпера).
-    """
-
+class TestLiveCollectionFloor:
     def _floors(self, getgems: float) -> dict:
         return {
             "Ice Cream": {
@@ -324,32 +317,24 @@ class TestReferenceFloorSnapshot:
             }
         }
 
-    async def test_reference_holds_old_floor_within_ttl(self, settings):
+    async def test_reference_tracks_new_lower_floor(self, settings):
         market = MarketAPI(settings)
         lot = Lot(
             gift_name="Ice Cream", lot_number="#1", price=6.5,
             marketplace_url="https://getgems.io/nft/0:x", source="getgems",
         )
-        # Первый вызов фиксирует снапшот 7.0.
         assert await market.reference_price(lot, self._floors(7.0)) == (7.0, "collection")
-        # Флор на рынке упал до 6.5 (андеркат) — эталон в пределах TTL
-        # остаётся 7.0, иначе сделка мгновенно «исчезает».
         ref, basis = await market.reference_price(lot, self._floors(6.5))
-        assert ref == 7.0
-        assert basis == "collection"
+        assert (ref, basis) == (6.5, "collection")
 
-    async def test_reference_renews_after_ttl(self, settings):
+    async def test_cheaper_other_market_limits_discount(self, settings):
         market = MarketAPI(settings)
-        lot = Lot(
-            gift_name="Ice Cream", lot_number="#2", price=6.5,
-            marketplace_url="https://getgems.io/nft/0:y", source="getgems",
-        )
-        assert (await market.reference_price(lot, self._floors(7.0)))[0] == 7.0
-        # Состарили снапшот за TTL — эталон принимает живой флор.
-        key = ("Ice Cream", "getgems")
-        floor, _ts = market._ref_snapshots[key]
-        market._ref_snapshots[key] = (floor, time.monotonic() - settings.REFERENCE_FLOOR_TTL_SEC - 1)
-        assert (await market.reference_price(lot, self._floors(6.5)))[0] == 6.5
+        lot = Lot(gift_name="Ice Cream", lot_number="#2", price=8,
+                  marketplace_url="https://getgems.io/nft/0:y", source="getgems")
+        info = {"floor": 12.0, "market_floors": {"getgems": 12, "portals": 8.5, "tgmrkt": 1}}
+        ref, basis = await market.reference_price(lot, {"Ice Cream": info})
+        assert (ref, basis) == (8.5, "collection")
+        assert build_signal(lot, ref, settings, floor_basis=basis).discount_pct == 5.9
 
     async def test_fragment_uses_live_global_floor(self, settings):
         """Ставка аукциона не двигает флоры Getgems/Portals — лаг не нужен."""
@@ -610,3 +595,18 @@ async def test_portals_listings_keep_cache_on_total_failure(settings, monkeypatc
 
     lots = await market._fetch_portals_listings()
     assert lots == cached
+
+
+async def test_calculator_uses_same_cross_market_floor(settings):
+    from unittest.mock import AsyncMock
+    from api.routes.gifts import floors_payload, models_payload
+
+    market = MarketAPI(settings)
+    market.get_floors = AsyncMock(return_value={"Ice Cream": {
+        "floor": 12.0, "market_floors": {"getgems": 12.0, "portals": 8.5},
+    }})
+    market.fetch_ton_usd_rate = AsyncMock(return_value=2)
+    market.get_trait_prices = AsyncMock(return_value=None)
+    floor, = await floors_payload(market, settings)
+    assert (floor["floor"], floor["floor_usd"]) == (8.5, 17)
+    assert (await models_payload(market, "Ice Cream"))["floor"] == 8.5

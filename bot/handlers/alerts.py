@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import get_settings
-from bot.database import count_active_alerts
+from bot.database import active_alert_condition, count_active_alerts
 from bot.handlers.ui import edit_screen
 from bot.keyboards import ALERTS_PAGE_SIZE, alerts_screen_kb, settings_kb
 from bot.models import Alert, User
@@ -24,7 +24,7 @@ router = Router(name="alerts")
 async def _load_alerts(session: AsyncSession, db_user: User) -> list[Alert]:
     result = await session.execute(
         select(Alert)
-        .where(Alert.user_id == db_user.id, Alert.is_active.is_(True))
+        .where(Alert.user_id == db_user.id, active_alert_condition(get_settings().FREE_ALERTS_LIMIT))
         .order_by(Alert.created_at.desc())
     )
     return list(result.scalars())
@@ -148,7 +148,7 @@ async def cb_delete_alert(
 async def cmd_alerts_quota(message: Message, session: AsyncSession, db_user: User) -> None:
     """/alerts_quota — сколько алертов доступно."""
     settings = get_settings()
-    used = await count_active_alerts(session, db_user)
+    used = await count_active_alerts(session, db_user, settings.FREE_ALERTS_LIMIT)
     if db_user.is_pro_active():
         await message.answer(f"👑 PRO: использовано <b>{used}</b> алертов, лимит — безлимит.")
     else:

@@ -193,16 +193,15 @@ class CryptoPaymentService:
         ``True`` — PRO начислен именно сейчас; ``False`` — инвойс не в БД,
         уже оплачен или юзер не найден (повторного начисления не будет).
         """
-        current = await self.db.get_crypto_invoice(invoice_id)
-        if current is None or current.status != "active":
-            return False
-        payment = await self.db.mark_crypto_paid(invoice_id)
-        if payment is None:
-            return False
-
         async with self.db.session() as session:
+            # Условный UPDATE сериализует кнопку проверки и фонового обработчика.
+            # Сбой PRO или бонуса откатит и статус счёта. Уведомления — после commit.
+            payment = await self.db.mark_crypto_paid(session, invoice_id)
+            if payment is None:
+                return False
             user = await session.get(User, payment.user_id)
             if user is None:
+                await session.rollback()
                 logger.error("Crypto invoice #%d: user %d not found", invoice_id, payment.user_id)
                 return False
             await activate_pro(session, user, payment.plan, month_days=self.settings.PRO_MONTH_DAYS)
@@ -214,7 +213,7 @@ class CryptoPaymentService:
             )
             # Рефералка: награда пригласившему за крипто-оплату.
             reward = await award_referral(
-                session, user, f"crypto:{payment.invoice_id}", "crypto"
+                session, user, f"crypto:{payment.invoice_id}", "crypto", settings=self.settings
             )
             referrer_tg = reward[0].telegram_id if reward is not None else None
             reward_days = reward[1] if reward is not None else 0.0

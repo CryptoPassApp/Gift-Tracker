@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
 from api.dependencies import get_current_user
-from bot.database import count_active_alerts
+from bot.database import active_alert_condition, count_active_alerts
 from bot.models import Alert, User
 from bot.services.market_api import GIFT_NAMES
 
@@ -64,7 +64,7 @@ async def list_alerts(request: Request, user: User = Depends(get_current_user)) 
     async with db.session() as session:
         stmt = (
             select(Alert)
-            .where(Alert.user_id == user.id, Alert.is_active.is_(True))
+            .where(Alert.user_id == user.id, active_alert_condition(request.app.state.settings.FREE_ALERTS_LIMIT))
             .order_by(Alert.created_at.desc())
         )
         alerts = list((await session.execute(stmt)).scalars())
@@ -92,7 +92,7 @@ async def create_alert(
         if fresh_user is None:
             raise HTTPException(status_code=404, detail="User not found")
 
-        used = await count_active_alerts(session, fresh_user)
+        used = await count_active_alerts(session, fresh_user, settings.FREE_ALERTS_LIMIT)
         limit = None if fresh_user.is_pro_active() else settings.FREE_ALERTS_LIMIT
         if limit is not None and used >= limit:
             raise HTTPException(

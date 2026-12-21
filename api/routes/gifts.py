@@ -20,6 +20,7 @@ from bot.services.market_api import (
     PORTALS_ITEM_URL,
     PORTALS_MARKET_URL,
     TONNEL_MARKET_URL,
+    collection_floor,
     confirmed_model_floor,
     fragment_model_image,
     friendly_address,
@@ -41,6 +42,7 @@ async def query_feed(
     limit: int | None = None,
     per_gift_limit: int | None = None,
     kind: str | None = None,
+    market: Any = None,
 ) -> list[SnipeSignal]:
     """Выборка ленты: только сделки + фильтры коллекции/модели и диапазона цен.
 
@@ -60,6 +62,11 @@ async def query_feed(
     fetch_limit = min(max(limit * 10, 100), 800)
 
     stmt = select(SnipeSignal).where(
+        or_(
+            SnipeSignal.is_auction.is_(False),
+            SnipeSignal.auction_end_ts.is_(None),
+            SnipeSignal.auction_end_ts > time.time(),
+        ),
         SnipeSignal.discount_pct > 0,
         # +0.03 TON после комиссии — не сделка: отсекаем по минимальному профиту.
         SnipeSignal.net_profit_ton >= float(settings.FEED_MIN_PROFIT_TON),
@@ -115,7 +122,14 @@ async def query_feed(
 
     selected: list[SnipeSignal] = []
     per_gift: dict[str, int] = {}
+    bids = None
     for sig in rows:
+        # До следующей сверки не выдаём снятый или изменившийся автобай.
+        if sig.floor_basis == "mrkt_bid":
+            if bids is None:
+                bids = await market._mrkt_top_bids() if market is not None else {}
+            if (bids.get(sig.gift_name) or {}).get("price") != sig.floor_price:
+                continue
         # До фоновой сверки старые карточки не должны попадать в ленту
         # или занимать лимит коллекции. Это касается и демо, и Mini App.
         if (sig.floor_basis or "").startswith("model_floor:") and not confirmed_model_floor(
@@ -229,6 +243,7 @@ async def floors_payload(
     изменение за 24ч (``None``, пока истории меньше суток).
     """
     floors = await market.get_floors()
+    minima = {name: collection_floor(info) for name, info in floors.items()}
     catalog = market.get_catalog() if hasattr(market, "get_catalog") else {}
     rate = (
         await market.fetch_ton_usd_rate()
@@ -239,11 +254,7 @@ async def floors_payload(
     changes: dict[str, float | None] = {}
     source = (settings.MARKET_SOURCE or "").strip().lower()
     if db is not None and floors and source in {"giftdataset", "real", "getgems"}:
-        current = {
-            name: float(info["floor"])
-            for name, info in floors.items()
-            if info.get("floor")
-        }
+        current = {name: price for name, price in minima.items() if price > 0}
         try:
             await db.record_floor_snapshot(current, settings.FLOOR_SNAPSHOT_INTERVAL_SEC)
             changes = await db.floor_changes(
@@ -286,8 +297,8 @@ async def floors_payload(
                 # Реальное имя NFT-коллекции (Plush Pepes, Ion Gems), без
                 # выдуманных «Rare Meme»-группировок.
                 "asset": entry.get("asset") or preset.get("asset") or name,
-                "floor": info["floor"],
-                "floor_usd": round(info["floor"] * rate, 2),
+                "floor": minima[name],
+                "floor_usd": round(minima[name] * rate, 2),
                 "change_24h": change,
                 "liquidity": info.get("liquidity") or {"label": "MED", "value": "med"},
                 "image": entry.get("image") or preset.get("image"),
@@ -358,7 +369,7 @@ async def models_payload(market: Any, name: str) -> dict[str, Any]:
         models = entries
     return {
         "name": name,
-        "floor": info.get("floor"),
+        "floor": collection_floor(info) or None,
         "models": models,
         "source": source if models else "none",
     }
@@ -435,6 +446,7 @@ async def get_feed(
         max_price=max_price,
         limit=limit,
         kind=kind,
+        market=request.app.state.market,
     )
     return [_signal_to_dict(sig) for sig in signals]
 

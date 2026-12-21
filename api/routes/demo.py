@@ -66,6 +66,7 @@ async def demo_feed(
         max_price=max_price,
         limit=count,
         kind=kind,
+        market=request.app.state.market,
     )
     return [_demo_signal_to_dict(sig) for sig in signals]
 

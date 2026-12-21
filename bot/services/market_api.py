@@ -392,6 +392,21 @@ class TraitPrices:
         return not (self.models or self.backdrops or self.symbols)
 
 
+def collection_floor(info: dict[str, Any]) -> float:
+    """Текущий минимум. Устаревшие котировки tgmrkt и старые снимки не участвуют."""
+    markets = info.get("market_floors") or {}
+    prices = []
+    for value in (info.get("floor"), markets.get("portals"), markets.get("getgems"),
+                  markets.get("fragment"), markets.get("tonnel")):
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(price) and price > 0:
+            prices.append(price)
+    return round(min(prices), 2) if prices else 0.0
+
+
 def confirmed_model_floor(sources: Any, floor: float) -> bool:
     """Старые карточки с одними соседями Portals и Fragment не подтверждены."""
     if not isinstance(sources, dict) or sources.get("confirmed") is not True:
@@ -489,10 +504,6 @@ class MarketAPI:
         self._getgems_floors_at: dict[str, float] = {}
         self._getgems_floors_cursor: int = 0
         self._getgems_next_request_at: float = 0.0
-        # Снапшоты эталона для поиска сделок: (gift, source) -> (floor, ts).
-        # Живой флор обновляется каждые пару минут, а самый дешёвый лот
-        # стоит РОВНО на флоре — без лага эталона лента структурно пустая.
-        self._ref_snapshots: dict[tuple[str, str], tuple[float, float]] = {}
         # Картинки моделей из листингов Portals: "Gift|model" -> photo_url.
         self._portal_model_images: dict[str, str] = {}
         # Кэп-предупреждения уже показанные: (gift, model) — иначе при каждом
@@ -611,6 +622,13 @@ class MarketAPI:
             self._floors_cache = floors
             self._floors_cached_at = now
             return floors
+
+    def discard_listing(self, url: str) -> None:
+        """Исключить снятый лот из сохранённых выдач до следующей загрузки с рынка."""
+        for cache in (self._portals_cache, self._tonapi_listings_cache,
+                      self._fragment_cache, self._fragment_sales_cache):
+            if cache:
+                cache[:] = [lot for lot in cache if lot.marketplace_url != url]
 
     async def get_listings(self) -> list[Lot]:
         """Возвращает новые лоты с активных маркетплейсов.
@@ -3225,14 +3243,18 @@ class MarketAPI:
             blob = json.loads(
                 Path(self.settings.MRKT_BIDS_FILE).read_text(encoding="utf-8")
             )
-            if time.time() - float(blob.get("ts") or 0) > 300:
+            if not isinstance(blob, dict) or not 0 <= time.time() - float(blob.get("ts") or 0) <= 300:
                 return {}
-            orders = blob.get("orders") or []
-        except (OSError, ValueError):
+            orders = blob.get("orders")
+            if not isinstance(orders, list):
+                return {}
+        except (OSError, TypeError, ValueError):
             return {}
 
         bids: dict[str, dict[str, float]] = {}
         for order in orders:
+            if not isinstance(order, dict):
+                continue
             gift = self._gift_by_name(str(order.get("collectionName") or ""))
             if not gift:
                 continue
@@ -3240,7 +3262,7 @@ class MarketAPI:
                 price = float(order.get("priceMaxNanoTONs")) / 1e9
             except (TypeError, ValueError):
                 continue
-            if price <= 0:
+            if not math.isfinite(price) or price <= 0:
                 continue
             current = bids.get(gift)
             if current is None or price > current["price"]:
@@ -3370,50 +3392,10 @@ class MarketAPI:
     async def reference_price(
         self, lot: Lot, floors: dict[str, dict[str, Any]]
     ) -> tuple[float, str]:
-        """Эталонная цена лота для поиска РЕАЛЬНЫХ выгодных предложений (снайпинга).
-
-        Для арбитража/ликвидаций эталоном служит реальный ликвидный флор коллекции на
-        маркетплейсе лота (или общий минимальный флор рынка).
-        Любой лот с ценой >= флор коллекции НЕ является скидкой (он стоит по
-        рыночной цене или с наценкой).
-
-        Модель может повышать эталон ТОЛЬКО для проверенных коллекций
-        с подтверждённым отдельным рынком (Plush Pepe Leonardo).
-        Для остальных 120 коллекций цены моделей из датасета — это единичные
-        неликвидные хотелки (например, Red Carpet 346 TON при реальном флоре 125 TON),
-        которые вызывают ложные срабатывания и показывают фейковую выгоду.
-        """
-        info = floors.get(lot.gift_name) or {}
-        market_floors = info.get("market_floors") or {}
-        source_floor = market_floors.get(lot.source)
-        live_floor = float(source_floor or info.get("floor") or 0.0)
-        if live_floor <= 0:
+        """Сравниваем с минимумом площадок, отдельно оцениваем модели и автобай."""
+        base = collection_floor(floors.get(lot.gift_name) or {})
+        if base <= 0:
             return 0.0, "unknown"
-
-        # Эталон фиксируется снапшотом на REFERENCE_FLOOR_TTL_SEC. Живой
-        # флор обновляется каждые минуты и мгновенно «съедает» любой
-        # андеркат: самый дешёвый лот ВСЕГДА стоит ровно на флоре, поэтому
-        # при живом эталоне лента структурно пустая (11.12: 248 лотов,
-        # min ratio ровно 1.0). Лаг ловит новые лоты ниже флора на момент
-        # последнего снапшота — это и есть сделка снайпера.
-        # Fragment-аукционы — исключение: ставка на Fragment не двигает
-        # флоры Getgems/Portals, сравниваем с ЖИВЫМ общим флором.
-        if lot.source == "fragment":
-            base = live_floor
-        else:
-            key = (lot.gift_name, str(lot.source or ""))
-            now = time.monotonic()
-            ttl = float(self.settings.REFERENCE_FLOOR_TTL_SEC)
-            snap = self._ref_snapshots.get(key)
-            if snap is None or (now - snap[1]) >= ttl:
-                snap = (live_floor, now)
-                self._ref_snapshots[key] = snap
-                # Страховка от роста карты (gift x source + переименования).
-                if len(self._ref_snapshots) > 4000:
-                    self._ref_snapshots = {
-                        k: v for k, v in self._ref_snapshots.items() if now - v[1] < ttl * 6
-                    }
-            base = snap[0]
 
         reference, basis = base, "collection"
 
@@ -3457,8 +3439,7 @@ class MarketAPI:
         # Для Portals старый снимок коллекции или датасет редкой модели
         # не должны поднимать подтверждённый флор лестницы.
         if lot.model and ladder_ref > 0 and (lot.source == "portals" or ladder_ref > reference):
-            reference = round(ladder_ref, 2)
-            basis = f"model_floor:{lot.model}"
+            return round(ladder_ref, 2), f"model_floor:{lot.model}"
 
         # Эталон может быть еще выше: топ-бида автобая MRKT — покупатель уже
         # стоит с деньгами и готов забрать подарок этой коллекции. Лот дешевле

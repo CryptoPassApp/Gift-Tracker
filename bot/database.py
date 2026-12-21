@@ -12,7 +12,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import AsyncIterator
 
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import delete, event, func, or_, select, update
+from sqlalchemy.orm import aliased
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
@@ -224,6 +225,7 @@ class Database:
         )
         # Время последнего снимка флоров (прореживаем запись в floor_snapshots).
         self._last_floor_snapshot_at: datetime | None = None
+        self.seen_revision = 0
 
     async def init(self) -> None:
         await init_db(self.engine)
@@ -267,8 +269,12 @@ class Database:
             return 0
         cutoff = datetime.utcnow() - timedelta(days=days)
         async with self.session() as session:
-            result = await session.execute(delete(SeenLot).where(SeenLot.seen_at < cutoff))
+            # Пока карточка в ленте, повторная публикация того же URL не нужна.
+            active = select(SnipeSignal.id).where(SnipeSignal.marketplace_url == SeenLot.url).exists()
+            result = await session.execute(delete(SeenLot).where(SeenLot.seen_at < cutoff, ~active))
             pruned_seen = int(result.rowcount or 0)
+        if pruned_seen:
+            self.seen_revision += 1
         # Журнал пушей держим 3 дня: хватит для кулдауна (30 мин) и
         # часового потолка, таблица не растёт бесконечно.
         push_cutoff = datetime.utcnow() - timedelta(days=3)
@@ -457,14 +463,25 @@ class Database:
                 session.expunge(row)
             return rows
 
-    async def delete_snipe_signal(self, signal_id: int) -> bool:
+    async def delete_snipe_signal(self, signal_id: int, *, release_url: bool = False) -> bool:
         """Удаляет запись ленты (лот изменился/продан); True если удалена."""
         async with self.session() as session:
             signal = await session.get(SnipeSignal, signal_id)
             if signal is None:
                 return False
             await session.delete(signal)
+            if release_url:
+                await session.execute(delete(SeenLot).where(SeenLot.url == signal.marketplace_url))
         return True
+
+    async def update_auction_end(self, signal_id: int, end_ts: float) -> None:
+        """Обновить дедлайн независимо от изменения ставки."""
+        async with self.session() as session:
+            await session.execute(
+                update(SnipeSignal)
+                .where(SnipeSignal.id == signal_id, SnipeSignal.is_auction.is_(True))
+                .values(auction_end_ts=end_ts)
+            )
 
     async def update_snipe_signal_pricing(
         self,
@@ -565,25 +582,17 @@ class Database:
             )
         return True
 
-    async def mark_crypto_paid(self, invoice_id: int, paid_at: datetime | None = None) -> CryptoPayment | None:
-        """Переводит инвойс в ``paid``; None — инвойс не найден в БД.
-
-        Повторный вызов для уже оплаченного инвойса ничего не меняет —
-        идемпотентность синхронизации (двойное начисление PRO невозможно).
-        """
-        moment = paid_at or datetime.utcnow()
-        async with self.session() as session:
-            payment = await session.get(CryptoPayment, invoice_id)
-            if payment is None:
-                return None
-            if payment.status == "paid":
-                return payment
-            payment.status = "paid"
-            payment.paid_at = moment
-            await session.flush()
-            session.expunge(payment)
-        logger.info("Crypto invoice #%d marked paid (%s)", invoice_id, payment.plan)
-        return payment
+    @staticmethod
+    async def mark_crypto_paid(session: AsyncSession, invoice_id: int) -> CryptoPayment | None:
+        """Захватить активный счёт в той же транзакции, где начисляется PRO."""
+        result = await session.execute(
+            update(CryptoPayment)
+            .where(CryptoPayment.invoice_id == invoice_id, CryptoPayment.status == "active")
+            .values(status="paid", paid_at=datetime.utcnow())
+        )
+        if result.rowcount != 1:
+            return None
+        return await session.get(CryptoPayment, invoice_id)
 
     async def active_crypto_invoices(self) -> list[CryptoPayment]:
         """Все инвойсы в статусе ``active`` — кандидаты на перепроверку."""
@@ -692,11 +701,28 @@ async def activate_pro(session: AsyncSession, user: User, plan: str, month_days:
         user.pro_expires_at = base + timedelta(days=month_days)
 
 
-async def count_active_alerts(session: AsyncSession, user: User) -> int:
-    from sqlalchemy import func
+def active_alert_condition(free_limit: int):
+    """После PRO временно оставляем первые N алертов пользователя по порядку создания."""
+    other = aliased(Alert)
+    first_ids = (
+        select(other.id)
+        .where(other.user_id == Alert.user_id, other.is_active.is_(True))
+        .order_by(other.created_at, other.id)
+        .limit(max(0, free_limit))
+        .correlate(Alert)
+    )
+    pro = Alert.user.has(
+        User.is_pro.is_(True)
+        & or_(User.pro_expires_at.is_(None), User.pro_expires_at > datetime.utcnow())
+    )
+    return Alert.is_active.is_(True) & or_(pro, Alert.id.in_(first_ids))
 
+
+async def count_active_alerts(session: AsyncSession, user: User, free_limit: int | None = None) -> int:
+    if free_limit is None:
+        free_limit = get_settings().FREE_ALERTS_LIMIT
     result = await session.execute(
-        select(func.count(Alert.id)).where(Alert.user_id == user.id, Alert.is_active.is_(True))
+        select(func.count(Alert.id)).where(Alert.user_id == user.id, active_alert_condition(free_limit))
     )
     return int(result.scalar_one())
 
@@ -897,6 +923,7 @@ __all__ = [
     "get_or_create_user",
     "activate_pro",
     "award_referral_invite",
+    "active_alert_condition",
     "count_active_alerts",
     "ensure_referral_code",
     "resolve_referral",

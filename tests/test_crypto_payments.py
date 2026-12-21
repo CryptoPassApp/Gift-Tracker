@@ -5,6 +5,8 @@ Crypto Pay API не вызывается по сети — httpx.MockTransport �
 """
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -209,3 +211,35 @@ def test_keyboard_crypto_rows():
     texts = [btn.text for row in with_crypto.inline_keyboard for btn in row]
     assert any("3" in text and "криптой" in text.lower() for text in texts)
     assert any("20" in text and "криптой" in text.lower() for text in texts)
+
+
+@pytest.mark.parametrize("failure", ["activate_pro", "award_referral"])
+async def test_failed_settlement_rolls_back_and_retries(tmp_path, db, monkeypatch, failure):
+    settings = _crypto_settings(tmp_path)
+    service = _service(settings, db, _client_with_routes({}))
+    user_id = await _make_user(db)
+    await db.create_crypto_invoice(42, user_id, "pro_month", "USDT", 3.0)
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("bot.services.crypto_payments." + failure, fail)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await service.settle_invoice(42)
+    unpaid = await db.get_crypto_invoice(42)
+    assert unpaid.status == "active" and unpaid.paid_at is None
+    assert not (await db.user_by_id(user_id)).is_pro_active()
+    assert await service.settle_invoice(42)
+    assert (await db.user_by_id(user_id)).is_pro_active()
+    assert not await service.settle_invoice(42)
+
+
+async def test_concurrent_settlement_activates_only_once(tmp_path, db):
+    service = _service(_crypto_settings(tmp_path), db, _client_with_routes({}))
+    user_id = await _make_user(db)
+    await db.create_crypto_invoice(43, user_id, "pro_month", "USDT", 3.0)
+    results = await asyncio.gather(service.settle_invoice(43), service.settle_invoice(43))
+    assert sorted(results) == [False, True]
+    assert (await db.get_crypto_invoice(43)).status == "paid"
+    assert (await db.user_by_id(user_id)).is_pro_active()

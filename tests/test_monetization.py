@@ -8,7 +8,7 @@ from bot.config import Settings
 from bot.database import activate_pro, count_active_alerts, get_or_create_user
 from bot.models import Alert, User
 from bot.services.notifier import Notifier
-from bot.services.sniper_engine import Signal
+from bot.services.sniper_engine import Signal, SniperEngine
 
 
 def make_signal(**overrides) -> Signal:
@@ -165,3 +165,29 @@ class TestNotifier:
         users = [User(telegram_id=i) for i in (1, 2, 3)]
         sent = await notifier.broadcast_admin_message(fake, from_chat_id=1, message_id=1, users=users)  # type: ignore[arg-type]
         assert sent == 3
+
+
+async def test_expired_pro_limits_before_gift_filter_and_recovers_after_renewal(db, settings):
+    from types import SimpleNamespace
+    from api.routes.alerts import list_alerts
+
+    settings.FREE_ALERTS_LIMIT = 1
+    engine = SniperEngine(None, db, Notifier(settings), settings)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db=db, settings=settings)))
+    async with db.session() as session:
+        user = await get_or_create_user(session, {"id": 26})
+        user.is_pro = True
+        user.pro_expires_at = datetime.utcnow() - timedelta(minutes=1)
+        for name in ("Plush Pepe", "Lol Pop", "Plush Pepe"):
+            session.add(Alert(user_id=user.id, gift_name=name, max_price=20.0))
+        await session.flush()
+        assert len(await engine._match_alerts(session, make_signal())) == 1
+        assert not await engine._match_alerts(session, make_signal(gift_name="Lol Pop"))
+    assert await db.expire_pro_subscriptions() == 1
+    assert len(await list_alerts(request, user)) == 1
+    async with db.session() as session:
+        current = await session.get(User, user.id)
+        await activate_pro(session, current, "pro_month")
+        await session.flush()
+        assert len(await engine._match_alerts(session, make_signal())) == 2
+    assert len(await list_alerts(request, current)) == 3

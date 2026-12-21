@@ -50,6 +50,7 @@ async def get_me(request: Request, user: User = Depends(get_current_user)) -> di
         "username": user.username,
         "first_name": user.first_name,
         "is_pro": user.is_pro_active(),
+        "free_alerts_limit": settings.FREE_ALERTS_LIMIT,
         "pro_expires_at": user.pro_expires_at.isoformat() + "Z" if user.pro_expires_at else None,
         "min_discount": float(user.min_discount or 0.0),
         # Фильтр реально применяется только к PRO; FREE видит 0 как «выключен».
