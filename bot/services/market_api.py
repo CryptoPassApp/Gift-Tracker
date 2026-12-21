@@ -367,6 +367,8 @@ class Lot:
     # она не является; выигрывает тот, кто перебил всех к концу таймера.
     is_auction: bool = False
     auction_end_ts: float | None = None  # unix ts конца аукциона (Fragment)
+    # Только для фиксированных лотов из TonAPI. Пустой адрес не подтверждает продажу.
+    getgems_sale_address: str | None = None
 
 
 @dataclass
@@ -442,6 +444,7 @@ class MarketAPI:
         self._model_asks_dirty = False
         self._load_model_asks()
         # TonAPI: троттлинг запросов и пауза после 429 (анонимный лимит — сутки).
+        self._tonapi_lock = asyncio.Lock()
         self._tonapi_next_request_at: float = 0.0
         self._tonapi_cooldown_until: float = 0.0
         # Время консенсуса TON (gen_utime мастерчейна) — для сверки end_time
@@ -2106,14 +2109,18 @@ class MarketAPI:
 
     async def _tonapi_wait(self) -> bool:
         """Выдерживает интервал между запросами; False — действует пауза после 429."""
-        now = time.monotonic()
-        if now < self._tonapi_cooldown_until:
-            return False
-        delay = self._tonapi_next_request_at - now
-        if delay > 0:
-            await asyncio.sleep(delay)
-        self._tonapi_next_request_at = time.monotonic() + self.settings.TONAPI_MIN_REQUEST_INTERVAL_SEC
-        return True
+        # Фоновая сверка и сканер не должны просыпаться в одном слоте.
+        async with self._tonapi_lock:
+            now = time.monotonic()
+            if now < self._tonapi_cooldown_until:
+                return False
+            delay = self._tonapi_next_request_at - now
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if time.monotonic() < self._tonapi_cooldown_until:
+                return False
+            self._tonapi_next_request_at = time.monotonic() + self.settings.TONAPI_MIN_REQUEST_INTERVAL_SEC
+            return True
 
     async def _fetch_tonapi_listings(self) -> list[Lot]:
         """Sale-лоты Getgems через TonAPI: несколько коллекций за проход."""
@@ -2286,6 +2293,46 @@ class MarketAPI:
         if auctions:
             logger.info("TonAPI: %d auction sale(s) harvested for alerts", len(auctions))
         return fixed, auctions
+
+    async def getgems_fixed_price(self, sale_address: str, nft_address: str) -> float | None:
+        """Цена активного контракта в TON, 0 — закрыт, None — нет подтверждения.
+
+        У Lol Pop #230156 и sale, и owner в индексе TonAPI указывали на
+        завершённую продажу. Факт завершения читаем из самого контракта.
+        """
+        if not nft_address or not re.fullmatch(r"0:[0-9a-fA-F]{64}|[EU]Q[\w-]{46}", sale_address):
+            return None
+        base = f"{self.settings.TONAPI_BASE_URL}/blockchain/accounts/{sale_address}/methods"
+        async with httpx.AsyncClient(timeout=8.0, headers=self._tonapi_headers()) as client:
+            for method in ("get_fix_price_data_v4", "get_sale_data"):
+                if not await self._tonapi_wait():
+                    return None
+                try:
+                    resp = await client.get(f"{base}/{method}")
+                    if resp.status_code != 200:
+                        return None
+                    payload = resp.json()
+                except (httpx.HTTPError, ValueError):
+                    return None
+                if not isinstance(payload, dict):
+                    return None
+                if payload.get("success") is False and payload.get("exit_code") == 11:
+                    # У v3 другой getter. При сетевой ошибке второй запрос не нужен.
+                    continue
+                data = payload.get("decoded")
+                if payload.get("success") is not True or not isinstance(data, dict):
+                    return None
+                if friendly_address(data.get("nft_address")) != friendly_address(nft_address):
+                    return None
+                if data.get("is_complete") is True:
+                    return 0.0
+                if data.get("is_complete") is not False or data.get("sold_at") not in (None, 0):
+                    return None
+                price = str(data.get("full_price"))
+                if not re.fullmatch(r"[0-9]{1,37}", price) or int(price) <= 0:
+                    return None
+                return int(price) / 1e9
+        return None
 
     async def is_auction_sale(self, sale_address: str) -> bool | None:
         """True — sale-контракт аукциона; False — фикс-цена; None — не узнали.
@@ -2904,6 +2951,7 @@ class MarketAPI:
                     lot_number=f"#{model_number}" if model_number else "#----",
                     price=round(price_ton, 2),
                     marketplace_url=f"https://getgems.io/nft/{clean_addr}",
+                    getgems_sale_address=str(sale.get("address") or ""),
                     item_address=clean_addr,
                     image_url=(
                         fragment_model_image(

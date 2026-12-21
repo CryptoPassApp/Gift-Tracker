@@ -603,6 +603,90 @@ async def _async(value):
     return value
 
 
+class TestGetgemsFixedSales:
+    # Индекс продолжал отдавать sale за 3.09 даже после завершения контракта.
+    NFT = "0:7a1f6b28c971af5e795d59587979b6420dd9504cbf20ff5ab66ba28ec69f4ea6"
+    SALE = "0:d53a2b4389986eae80dc59ce002ed3c999367269be24f8dbb4925ca79d9ad915"
+
+    def item(self):
+        return {
+            "address": self.NFT, "metadata": {"name": "Lol Pop #230156"},
+            "sale": {"address": self.SALE, "market": {"name": "Getgems Sales"},
+                     "price": {"value": "3090000000", "currency_type": "native"}},
+        }
+
+    def contract(self, **fields):
+        return {"success": True, "decoded": {
+            "is_complete": False, "full_price": "3090000000", "sold_at": 0,
+            "nft_address": self.NFT, **fields,
+        }}
+
+    def responses(self, monkeypatch, market, *responses):
+        monkeypatch.setattr(market, "_tonapi_wait", AsyncMock(return_value=True))
+        get = AsyncMock(side_effect=[httpx.Response(200, json=r) if isinstance(r, dict) else r
+                                     for r in responses])
+        monkeypatch.setattr(httpx.AsyncClient, "get", get)
+        return get
+
+    @pytest.mark.parametrize("fields,expected", [
+        ({}, 3.09), ({"is_complete": True, "sold_at": 1788180149}, 0),
+        ({"is_complete": True}, 0), ({"is_complete": "false"}, None),
+        ({"full_price": "NaN"}, None), ({"nft_address": "0:" + "1" * 64}, None),
+        ({"is_complete": None}, None), ({"sold_at": 123}, None),
+    ])
+    async def test_contract(self, settings, monkeypatch, fields, expected):
+        market = _market(settings)
+        get = self.responses(monkeypatch, market, self.contract(**fields))
+        assert await market.getgems_fixed_price(self.SALE, friendly_address(self.NFT)) == expected
+        assert get.await_args.args[0].endswith(f"/{self.SALE}/methods/get_fix_price_data_v4")
+
+    async def test_legacy_contract(self, settings, monkeypatch):
+        market = _market(settings)
+        get = self.responses(monkeypatch, market, {"success": False, "exit_code": 11}, self.contract())
+        assert await market.getgems_fixed_price(self.SALE, self.NFT) == 3.09
+        assert get.await_args.args[0].endswith("/methods/get_sale_data")
+
+    async def test_scan_ignores_closed_or_unknown_before_claim(self, db, settings, monkeypatch):
+        engine, market = await _engine(db, settings, monkeypatch)
+        engine._last_feed_verify = time.monotonic()
+        lots = market._parse_tonapi_items([self.item()], "Lol Pop", {})
+        assert lots[0].getgems_sale_address == self.SALE
+        monkeypatch.setattr(market, "get_floors", AsyncMock(return_value={"Lol Pop": {"floor": 7.4}}))
+        monkeypatch.setattr(market, "get_listings", AsyncMock(return_value=lots))
+        monkeypatch.setattr(market, "reference_price", AsyncMock(return_value=(7.4, "collection")))
+        dispatch = AsyncMock()
+        monkeypatch.setattr(engine, "_persist_and_dispatch", dispatch)
+        self.responses(monkeypatch, market, self.contract(is_complete=True, sold_at=1788180149),
+                       httpx.Response(429), httpx.ReadTimeout("timeout"),
+                       self.contract(full_price="7000000000"), self.contract())
+        for _ in range(4):
+            assert await engine.scan_once() == []
+            dispatch.assert_not_awaited()
+            assert lots[0].marketplace_url not in engine._seen
+        await engine.scan_once()
+        dispatch.assert_awaited_once()
+
+    async def test_lol_pop_stale_index_removed_only_on_confirmation(self, db, settings, monkeypatch):
+        engine, market = await _engine(db, settings, monkeypatch)
+        addr = friendly_address(self.NFT)
+        async with db.session() as session:
+            session.add(SnipeSignal(
+                gift_name="Lol Pop", lot_number="#230156", floor_price=7.4, deal_price=3.09,
+                discount_pct=58.2, net_profit_ton=3.86, marketplace_url=f"https://getgems.io/nft/{addr}",
+                source="getgems", model="Spectrum", floor_basis="collection", is_auction=False,
+            ))
+        monkeypatch.setattr(market, "fetch_tonapi_item", AsyncMock(return_value=self.item()))
+        monkeypatch.setattr(market, "is_auction_sale", AsyncMock(return_value=False))
+        self.responses(monkeypatch, market, httpx.Response(503), self.contract(full_price="2900000000"),
+                       self.contract(is_complete=True, sold_at=1788180149))
+        assert await engine.verify_feed() == 0
+        assert (await _rows(db))[0].deal_price == 3.09
+        assert await engine.verify_feed() == 0
+        assert (await _rows(db))[0].deal_price == 2.9
+        assert await engine.verify_feed() == 1
+        assert await _rows(db) == []
+
+
 class TestFeedVerification:
     async def _insert(self, db, *, deal=20.21, floor=27.89) -> None:
         async with db.session() as session:

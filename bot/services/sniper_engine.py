@@ -363,6 +363,17 @@ class SniperEngine:
                 skipped_long_auction += 1
                 continue
 
+            # Проверяем только выгодные кандидаты. При сбое не занимаем URL
+            # в дедупликации, иначе реальный лот пропадёт до конца срока хранения.
+            if lot.source == "getgems" and not lot.is_auction and lot.getgems_sale_address is not None:
+                if lot.marketplace_url in self._seen:
+                    continue
+                price = await self.market.getgems_fixed_price(
+                    lot.getgems_sale_address, lot.item_address or ""
+                )
+                if not price or round(price, 2) != lot.price:
+                    continue
+
             # Дедупликация — после оценки: лот, который сейчас дороже флора,
             # позже может стать выгодным, и его нельзя «сжигать» отметкой.
             if not await self._claim_lot(lot.marketplace_url):
@@ -636,6 +647,20 @@ class SniperEngine:
                 if sale_addr and await self.market.is_auction_sale(sale_addr) is True:
                     await self.db.delete_snipe_signal(signal.id)
                     removed += 1
+                    continue
+                if sale_addr:
+                    price = await self.market.getgems_fixed_price(sale_addr, nft_address)
+                    if price is None:
+                        continue
+                    if price == 0:
+                        await self.db.delete_snipe_signal(signal.id)
+                        removed += 1
+                        continue
+                    result = await self._apply_live_price(signal, price)
+                    if result == "removed":
+                        removed += 1
+                    elif result == "updated":
+                        updated += 1
                     continue
             if signal.is_auction and sale_addr:
                 # Контрактный факт-чекер: sale-объект жив, пока аукцион не
